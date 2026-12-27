@@ -1,0 +1,331 @@
+# Configuration, layout descriptors, and exact parameter counts for NNT models.
+
+@[repr(U8)]
+enum BlockSharing
+  shared = 0
+  separate = 1
+  per_layer = 2
+end
+
+@[repr(U8)]
+enum ChannelKind
+  subspace = 0
+  none = 1
+end
+
+@[repr(U8)]
+enum TaskKind
+  sorting = 0
+  addition = 1
+  reversal = 2
+  parity = 3
+end
+
+@[nogc]
+def default_heads(dim: Usize) -> Usize
+  if dim >= 8 and (dim % 8) == 0
+    return 4
+  end
+  if dim >= 4 and (dim % 4) == 0
+    return 2
+  end
+  1
+end
+
+struct NntConfig
+  layers: Usize
+  width: Usize
+  dim: Usize
+  heads: Usize
+  ffn_dim: Usize
+  rank: Usize
+  input_dim: Usize
+  output_dim: Usize
+  min_passes: Usize
+  max_passes: Usize
+  rope_base: F64
+  norm_eps: F32
+  sharing: BlockSharing
+  channel: ChannelKind
+  zero_state_guard: Bool
+  time_stepped: Bool
+
+  @[nogc]
+  def n_cells() -> Usize
+    @layers * @width
+  end
+
+  @[nogc]
+  def n_blocks() -> Usize
+    match @sharing
+    when BlockSharing.shared
+      1
+    when BlockSharing.per_layer
+      @layers
+    when BlockSharing.separate
+      @layers * @width
+    end
+  end
+
+  @[nogc]
+  def cell_layer(cid: Usize) -> Usize
+    cid / @width
+  end
+
+  @[nogc]
+  def cell_below(cid: Usize) -> I64
+    if cid < @width
+      return -1
+    end
+    (cid - @width).to_i64
+  end
+
+  @[nogc]
+  def is_bottom(cid: Usize) -> Bool
+    cid < @width
+  end
+
+  @[nogc]
+  def block_for_cell(cid: Usize) -> Usize
+    match @sharing
+    when BlockSharing.shared
+      0
+    when BlockSharing.per_layer
+      cid / @width
+    when BlockSharing.separate
+      cid
+    end
+  end
+
+  @[nogc]
+  def is_rank_edge(src: Usize, dst: Usize) -> Bool
+    if src == dst
+      return false
+    end
+    ls = src / @width
+    ld = dst / @width
+    if ls == ld
+      return true
+    end
+    if ls + 1 == ld or ld + 1 == ls
+      return true
+    end
+    false
+  end
+
+  @[nogc]
+  def n_rank_edges() -> Usize
+    match @channel
+    when ChannelKind.none
+      return 0
+    when ChannelKind.subspace
+      if @rank == 0
+        return 0
+      end
+      n = @layers * @width
+      count: Usize = 0
+      dst: Usize = 0
+      while dst < n
+        src: Usize = 0
+        while src < n
+          if self.is_rank_edge(src, dst)
+            count += 1
+          end
+          src += 1
+        end
+        dst += 1
+      end
+      return count
+    end
+  end
+
+  @[nogc]
+  def head_dim() -> Usize
+    @dim / @heads
+  end
+
+  @[nogc]
+  def block_param_count() -> Usize
+    # norm1 (d) + wq, wk, wv, wo (4*d*d) + norm2 (d) + w1 (d*ffn) + w2 (ffn*d)
+    2 * @dim + 4 * @dim * @dim + 2 * @dim * @ffn_dim
+  end
+
+  @[nogc]
+  def copy_param_count() -> Usize
+    n = self.n_cells()
+    n * n
+  end
+
+  @[nogc]
+  def rank_param_count() -> Usize
+    self.n_rank_edges() * 2 * @dim * @rank
+  end
+
+  @[nogc]
+  def mem_param_count() -> Usize
+    if !@time_stepped
+      return 0
+    end
+    n = self.n_cells()
+    # Per cell: learned initial memory vector (d) + learned projection matrix (d*d)
+    n * (@dim + @dim * @dim)
+  end
+
+  @[nogc]
+  def validate() -> String?
+    if @layers == 0 or @width == 0
+      return "layers and width must be positive"
+    end
+    if @dim == 0 or @ffn_dim == 0
+      return "dim and ffn_dim must be positive"
+    end
+    if @heads == 0 or (@dim % @heads) != 0
+      return "dim must be divisible by heads"
+    end
+    if ((@dim / @heads) % 2) != 0
+      return "head_dim (dim / heads) must be even for RoPE"
+    end
+    if @input_dim == 0 or @output_dim == 0
+      return "input_dim and output_dim must be positive"
+    end
+    if @min_passes == 0 or @max_passes < @min_passes
+      return "pass range must satisfy 1 <= min_passes <= max_passes"
+    end
+    nil
+  end
+end
+
+struct ParamLayout
+  in_proj_off: Usize
+  in_proj_len: Usize
+  blocks_off: Usize
+  block_len: Usize
+  n_blocks: Usize
+  copy_off: Usize
+  copy_len: Usize
+  rank_v_off: Usize
+  rank_u_off: Usize
+  rank_half_len: Usize
+  final_norm_off: Usize
+  final_norm_len: Usize
+  out_proj_off: Usize
+  out_proj_len: Usize
+  mem_init_off: Usize
+  mem_proj_off: Usize
+  mem_len: Usize
+  total_params: Usize
+
+  @[nogc]
+  def block_offset(block_idx: Usize) -> Usize
+    @blocks_off + block_idx * @block_len
+  end
+
+  @[nogc]
+  def active_param_count(cfg: NntConfig) -> Usize
+    # Count only trained parameters (excludes masked copy entries in ChannelKind.none).
+    copies = cfg.copy_param_count()
+    match cfg.channel
+    when ChannelKind.none
+      nc = cfg.n_cells()
+      copies = 2 * nc - cfg.width
+    when ChannelKind.subspace
+      copies = cfg.copy_param_count()
+    end
+    @in_proj_len + @n_blocks * @block_len + copies + 2 * @rank_half_len + @final_norm_len + @out_proj_len + @mem_len
+  end
+end
+
+@[nogc]
+def nnt_config_paper_sorting() -> NntConfig
+  NntConfig.new(
+    8, 8, 16, 4, 64, 1, 6, 4, 9, 12,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.shared, ChannelKind.subspace,
+    true, false
+  )
+end
+
+@[nogc]
+def nnt_config_paper_addition() -> NntConfig
+  NntConfig.new(
+    8, 8, 16, 4, 64, 1, 3, 1, 9, 12,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.shared, ChannelKind.subspace,
+    true, false
+  )
+end
+
+@[nogc]
+def nnt_config_paper_reversal() -> NntConfig
+  NntConfig.new(
+    8, 8, 16, 4, 64, 1, 5, 4, 9, 12,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.shared, ChannelKind.subspace,
+    true, false
+  )
+end
+
+@[nogc]
+def nnt_config_paper_parity() -> NntConfig
+  NntConfig.new(
+    8, 2, 16, 4, 64, 1, 2, 1, 8, 8,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.separate, ChannelKind.subspace,
+    true, true
+  )
+end
+
+@[nogc]
+def param_layout_build(cfg: NntConfig) -> ParamLayout
+  off: Usize = 0
+  in_proj_off = off
+  in_proj_len = cfg.input_dim * cfg.dim
+  off += in_proj_len
+
+  blocks_off = off
+  block_len = cfg.block_param_count()
+  n_blocks = cfg.n_blocks()
+  off += n_blocks * block_len
+
+  copy_off = off
+  copy_len = cfg.copy_param_count()
+  off += copy_len
+
+  edges = cfg.n_rank_edges()
+  rank_half_len = edges * cfg.dim * cfg.rank
+  rank_v_off = off
+  off += rank_half_len
+  rank_u_off = off
+  off += rank_half_len
+
+  final_norm_off = off
+  final_norm_len = cfg.dim
+  off += final_norm_len
+
+  out_proj_off = off
+  out_proj_len = cfg.dim * cfg.output_dim
+  off += out_proj_len
+
+  mem_init_off = off
+  mem_proj_off = off
+  mem_len: Usize = 0
+  if cfg.time_stepped
+    nc = cfg.n_cells()
+    mem_init_len = nc * cfg.dim
+    mem_proj_len = nc * cfg.dim * cfg.dim
+    mem_proj_off = off + mem_init_len
+    mem_len = mem_init_len + mem_proj_len
+    off += mem_len
+  end
+
+  ParamLayout.new(
+    in_proj_off, in_proj_len,
+    blocks_off, block_len, n_blocks,
+    copy_off, copy_len,
+    rank_v_off, rank_u_off, rank_half_len,
+    final_norm_off, final_norm_len,
+    out_proj_off, out_proj_len,
+    mem_init_off, mem_proj_off, mem_len,
+    off
+  )
+end

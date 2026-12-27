@@ -1,0 +1,56 @@
+import test
+import math_ops
+import rng
+
+def approx_eq(a: F64, b: F64, tol: F64) -> Bool
+  abs_f64(a - b) <= tol
+end
+
+def test_exp_ln_identities() -> Void
+  assert(approx_eq(exp_f64(0.0), 1.0, 0.000000000001), "exp(0) == 1")
+  assert(approx_eq(exp_f64(1.0), 2.718281828459045, 0.000000000001), "exp(1) == e")
+  assert(approx_eq(ln_f64(1.0), 0.0, 0.000000000001), "ln(1) == 0")
+  assert(approx_eq(ln_f64(exp_f64(2.5)), 2.5, 0.00000000001), "ln(exp(2.5)) == 2.5")
+  assert(approx_eq(ln_f64(exp_f64(-3.7)), -3.7, 0.00000000001), "ln(exp(-3.7)) == -3.7")
+  assert(approx_eq(pow_f64(10000.0, -0.5), 0.01, 0.000000000001), "10000^-0.5 == 0.01")
+end
+
+def test_trig_and_tanh() -> Void
+  assert(approx_eq(sin_f64(0.0), 0.0, 0.000000000001), "sin(0) == 0")
+  assert(approx_eq(cos_f64(0.0), 1.0, 0.000000000001), "cos(0) == 1")
+  assert(approx_eq(sin_f64(pi() * 0.5), 1.0, 0.000000000001), "sin(pi/2) == 1")
+  assert(approx_eq(cos_f64(pi()), -1.0, 0.000000000001), "cos(pi) == -1")
+  x = 1.234
+  sc = sin_f64(x) * sin_f64(x) + cos_f64(x) * cos_f64(x)
+  assert(approx_eq(sc, 1.0, 0.000000000001), "sin^2 + cos^2 == 1")
+  assert(approx_eq(tanh_f64(0.0), 0.0, 0.000000000001), "tanh(0) == 0")
+  assert(approx_eq(tanh_f64(25.0), 1.0, 0.000000000001), "tanh saturates positive")
+  assert(approx_eq(tanh_f64(-25.0), -1.0, 0.000000000001), "tanh saturates negative")
+end
+
+def test_gelu_grad_matches_fd() -> Void
+  eps = 0.000001
+  pts = [-2.5, -1.0, -0.25, 0.0, 0.3, 1.1, 2.8]
+  for x in pts
+    fd = (gelu_f64(x + eps) - gelu_f64(x - eps)) / (2.0 * eps)
+    an = gelu_grad_f64(x)
+    assert(approx_eq(fd, an, 0.000001), "gelu_grad matches finite difference")
+  end
+end
+
+def test_sigmoid_and_bce() -> Void
+  assert(approx_eq(sigmoid_f64(0.0), 0.5, 0.000000000001), "sigmoid(0) == 0.5")
+  assert(approx_eq(bce_with_logits_f64(0.0, 1.0), ln2(), 0.000000000001), "bce(0, 1) == ln2")
+  assert(is_finite_f64(bce_with_logits_f64(100.0, 0.0)), "bce large positive finite")
+  assert(is_finite_f64(bce_with_logits_f64(-100.0, 1.0)), "bce large negative finite")
+end
+
+def test_rng_determinism() -> Void
+  a = rng_seed(12345)
+  b = rng_seed(12345)
+  i: Usize = 0
+  while i < 16
+    assert_eq_u64(a.next_u64(), b.next_u64(), "seeded rng matches")
+    i += 1
+  end
+end

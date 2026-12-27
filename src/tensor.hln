@@ -1,0 +1,304 @@
+# Contiguous F32 buffer utilities and basic linear-algebra / normalisation kernels.
+
+import math_ops
+
+struct BufF32
+  data: Slice[F32]
+  len: Usize
+  cap: Usize
+
+  @[nogc]
+  mut def zero() -> Void
+    i: Usize = 0
+    while i < @len
+      @data[i] = 0.0.to_f32
+      i += 1
+    end
+  end
+
+  @[nogc]
+  mut def fill(val: F32) -> Void
+    i: Usize = 0
+    while i < @len
+      @data[i] = val
+      i += 1
+    end
+  end
+
+  @[nogc]
+  mut def free() -> Void
+    if @cap > 0
+      Heap.free_slice(@data)
+      @len = 0
+      @cap = 0
+    end
+  end
+
+  @[nogc]
+  def at(idx: Usize) -> F32
+    @data[idx]
+  end
+
+  @[nogc]
+  mut def set(idx: Usize, val: F32) -> Void
+    @data[idx] = val
+  end
+
+  @[nogc]
+  mut def add_at(idx: Usize, delta: F32) -> Void
+    @data[idx] = @data[idx] + delta
+  end
+
+  @[nogc]
+  def ptr_at(offset: Usize) -> Ptr[F32]
+    &@data.ptr[offset]
+  end
+end
+
+@[nogc]
+def zero_f32(p: Ptr[F32], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    p[i] = 0.0.to_f32
+    i += 1
+  end
+end
+
+@[nogc]
+def copy_f32(dst: Ptr[F32], src: Ptr[F32], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def add_scaled_f32(dst: Ptr[F32], src: Ptr[F32], scale: F32, n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = dst[i] + scale * src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def dot_f32(a: Ptr[F32], b: Ptr[F32], n: Usize) -> F32
+  acc = 0.0
+  i: Usize = 0
+  while i < n
+    acc += a[i].to_f64 * b[i].to_f64
+    i += 1
+  end
+  acc.to_f32
+end
+
+@[nogc]
+def has_nonzero_f32(p: Ptr[F32], n: Usize) -> Bool
+  i: Usize = 0
+  while i < n
+    if p[i] != 0.0.to_f32
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+# Bias-free matrix multiply: y[rows, out_d] = x[rows, in_d] @ w[in_d, out_d].
+# Accumulates in F64 for numerical stability during gradient checks.
+@[nogc]
+def matmul_f32(x: Ptr[F32], w: Ptr[F32], y: Ptr[F32], rows: Usize, in_d: Usize, out_d: Usize) -> Void
+  r: Usize = 0
+  while r < rows
+    xr = &x[r * in_d]
+    yr = &y[r * out_d]
+    o: Usize = 0
+    while o < out_d
+      acc = 0.0
+      k: Usize = 0
+      while k < in_d
+        acc += xr[k].to_f64 * w[k * out_d + o].to_f64
+        k += 1
+      end
+      yr[o] = acc.to_f32
+      o += 1
+    end
+    r += 1
+  end
+end
+
+# Backward for y = x @ w: accumulates into dx and dw.
+@[nogc]
+def matmul_bwd_f32(
+  x: Ptr[F32],
+  w: Ptr[F32],
+  dy: Ptr[F32],
+  dx: Ptr[F32],
+  dw: Ptr[F32],
+  rows: Usize,
+  in_d: Usize,
+  out_d: Usize
+) -> Void
+  r: Usize = 0
+  while r < rows
+    xr = &x[r * in_d]
+    dyr = &dy[r * out_d]
+    dxr = &dx[r * in_d]
+    k: Usize = 0
+    while k < in_d
+      xk = xr[k].to_f64
+      acc = 0.0
+      o: Usize = 0
+      while o < out_d
+        g = dyr[o].to_f64
+        acc += g * w[k * out_d + o].to_f64
+        dw[k * out_d + o] = (dw[k * out_d + o].to_f64 + xk * g).to_f32
+        o += 1
+      end
+      dxr[k] = (dxr[k].to_f64 + acc).to_f32
+      k += 1
+    end
+    r += 1
+  end
+end
+
+# Parameter-free per-token unit-RMS rescaling N(x) from Equation (1).
+# Stores inv_rms[t] = 1 / sqrt(mean(x[t]^2) + eps) for the backward pass.
+@[nogc]
+def unit_rms_fwd(x: Ptr[F32], y: Ptr[F32], inv_rms: Ptr[F32], seq_len: Usize, dim: Usize, eps: F32) -> Void
+  inv_d = 1.0 / dim.to_f64
+  eps64 = eps.to_f64
+  t: Usize = 0
+  while t < seq_len
+    xt = &x[t * dim]
+    yt = &y[t * dim]
+    ss = 0.0
+    k: Usize = 0
+    while k < dim
+      v = xt[k].to_f64
+      ss += v * v
+      k += 1
+    end
+    ir = 1.0 / sqrt_f64(ss * inv_d + eps64)
+    inv_rms[t] = ir.to_f32
+    k = 0
+    while k < dim
+      yt[k] = (xt[k].to_f64 * ir).to_f32
+      k += 1
+    end
+    t += 1
+  end
+end
+
+# Backward for unit-RMS rescaling: accumulates into dx.
+@[nogc]
+def unit_rms_bwd(
+  y_hat: Ptr[F32],
+  inv_rms: Ptr[F32],
+  dy: Ptr[F32],
+  dx: Ptr[F32],
+  seq_len: Usize,
+  dim: Usize
+) -> Void
+  inv_d = 1.0 / dim.to_f64
+  t: Usize = 0
+  while t < seq_len
+    yh = &y_hat[t * dim]
+    dyt = &dy[t * dim]
+    dxt = &dx[t * dim]
+    ir = inv_rms[t].to_f64
+    dot_gy = 0.0
+    k: Usize = 0
+    while k < dim
+      dot_gy += dyt[k].to_f64 * yh[k].to_f64
+      k += 1
+    end
+    coeff = dot_gy * inv_d
+    k = 0
+    while k < dim
+      g = (dyt[k].to_f64 - yh[k].to_f64 * coeff) * ir
+      dxt[k] = (dxt[k].to_f64 + g).to_f32
+      k += 1
+    end
+    t += 1
+  end
+end
+
+# Learned-gain RMSNorm forward: y[t, k] = gamma[k] * x[t, k] * inv_rms[t].
+@[nogc]
+def rmsnorm_fwd(
+  x: Ptr[F32],
+  gamma: Ptr[F32],
+  x_hat: Ptr[F32],
+  y: Ptr[F32],
+  inv_rms: Ptr[F32],
+  seq_len: Usize,
+  dim: Usize,
+  eps: F32
+) -> Void
+  unit_rms_fwd(x, x_hat, inv_rms, seq_len, dim, eps)
+  t: Usize = 0
+  while t < seq_len
+    xh = &x_hat[t * dim]
+    yt = &y[t * dim]
+    k: Usize = 0
+    while k < dim
+      yt[k] = (xh[k].to_f64 * gamma[k].to_f64).to_f32
+      k += 1
+    end
+    t += 1
+  end
+end
+
+# Learned-gain RMSNorm backward: accumulates into dx and dgamma.
+@[nogc]
+def rmsnorm_bwd(
+  x_hat: Ptr[F32],
+  gamma: Ptr[F32],
+  inv_rms: Ptr[F32],
+  dy: Ptr[F32],
+  dx: Ptr[F32],
+  dgamma: Ptr[F32],
+  seq_len: Usize,
+  dim: Usize
+) -> Void
+  inv_d = 1.0 / dim.to_f64
+  t: Usize = 0
+  while t < seq_len
+    xh = &x_hat[t * dim]
+    dyt = &dy[t * dim]
+    dxt = &dx[t * dim]
+    ir = inv_rms[t].to_f64
+    dot_gy = 0.0
+    k: Usize = 0
+    while k < dim
+      dy_k = dyt[k].to_f64
+      xh_k = xh[k].to_f64
+      dgamma[k] = (dgamma[k].to_f64 + dy_k * xh_k).to_f32
+      dot_gy += dy_k * gamma[k].to_f64 * xh_k
+      k += 1
+    end
+    coeff = dot_gy * inv_d
+    k = 0
+    while k < dim
+      g_hat = dyt[k].to_f64 * gamma[k].to_f64
+      g = (g_hat - xh[k].to_f64 * coeff) * ir
+      dxt[k] = (dxt[k].to_f64 + g).to_f32
+      k += 1
+    end
+    t += 1
+  end
+end
+
+@[nogc]
+def buf_f32_alloc(n: Usize) -> BufF32
+  alloc_n = max_usize(n, 1)
+  sl = Heap.alloc_slice[F32](alloc_n)
+  i: Usize = 0
+  while i < alloc_n
+    sl[i] = 0.0.to_f32
+    i += 1
+  end
+  BufF32.new(sl, n, alloc_n)
+end

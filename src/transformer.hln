@@ -1,0 +1,450 @@
+# Bias-free pre-norm Transformer block: RMSNorm -> causal RoPE attention -> RMSNorm -> GELU MLP.
+
+import math_ops
+import tensor
+import rng
+
+struct BlockOffsets
+  norm1: Usize
+  wq: Usize
+  wk: Usize
+  wv: Usize
+  wo: Usize
+  norm2: Usize
+  w1: Usize
+  w2: Usize
+  total: Usize
+
+end
+
+@[nogc]
+def init_block_params(
+  params: Ptr[F32],
+  off: BlockOffsets,
+  dim: Usize,
+  ffn_dim: Usize,
+  gen: Ptr[Rng]
+) -> Void
+  i: Usize = 0
+  while i < dim
+    params[off.norm1 + i] = 1.0.to_f32
+    params[off.norm2 + i] = 1.0.to_f32
+    i += 1
+  end
+  std_d = (1.0 / sqrt_f64(dim.to_f64)).to_f32
+  std_f = (1.0 / sqrt_f64(ffn_dim.to_f64)).to_f32
+  dd = dim * dim
+  i = 0
+  while i < dd
+    params[off.wq + i] = gen.next_normal_f32(std_d)
+    params[off.wk + i] = gen.next_normal_f32(std_d)
+    params[off.wv + i] = gen.next_normal_f32(std_d)
+    params[off.wo + i] = gen.next_normal_f32(std_d)
+    i += 1
+  end
+  df = dim * ffn_dim
+  i = 0
+  while i < df
+    params[off.w1 + i] = gen.next_normal_f32(std_d)
+    params[off.w2 + i] = gen.next_normal_f32(std_f)
+    i += 1
+  end
+end
+
+# Per-cell, per-pass activation buffer for one Transformer block invocation.
+struct BlockAct
+  x1_hat: BufF32
+  n1_out: BufF32
+  inv_rms1: BufF32
+  q: BufF32
+  k: BufF32
+  v: BufF32
+  probs: BufF32
+  ctx: BufF32
+  h1: BufF32
+  x2_hat: BufF32
+  n2_out: BufF32
+  inv_rms2: BufF32
+  ffn_pre: BufF32
+  ffn_act: BufF32
+  max_seq: Usize
+  dim: Usize
+  heads: Usize
+  ffn_dim: Usize
+
+  @[nogc]
+  mut def free() -> Void
+    @x1_hat.free()
+    @n1_out.free()
+    @inv_rms1.free()
+    @q.free()
+    @k.free()
+    @v.free()
+    @probs.free()
+    @ctx.free()
+    @h1.free()
+    @x2_hat.free()
+    @n2_out.free()
+    @inv_rms2.free()
+    @ffn_pre.free()
+    @ffn_act.free()
+  end
+end
+
+# Reusable scratch buffers for block backward pass (zero allocation per step).
+struct BlockScratch
+  d_y: BufF32
+  d_ffn_act: BufF32
+  d_ffn_pre: BufF32
+  d_n2: BufF32
+  d_h1: BufF32
+  d_ctx: BufF32
+  d_q: BufF32
+  d_k: BufF32
+  d_v: BufF32
+  d_n1: BufF32
+  d_p: BufF32
+  scores: BufF32
+
+  @[nogc]
+  mut def free() -> Void
+    @d_y.free()
+    @d_ffn_act.free()
+    @d_ffn_pre.free()
+    @d_n2.free()
+    @d_h1.free()
+    @d_ctx.free()
+    @d_q.free()
+    @d_k.free()
+    @d_v.free()
+    @d_n1.free()
+    @d_p.free()
+    @scores.free()
+  end
+end
+
+@[nogc]
+def rope_apply_inplace(
+  vec: Ptr[F32],
+  seq_len: Usize,
+  dim: Usize,
+  heads: Usize,
+  rope_base: F64,
+  inverse: Bool
+) -> Void
+  hd = dim / heads
+  half = hd / 2
+  t: Usize = 0
+  while t < seq_len
+    tf = t.to_f64
+    h: Usize = 0
+    while h < heads
+      base = &vec[t * dim + h * hd]
+      i: Usize = 0
+      while i < half
+        exp = (0.0 - (2 * i).to_f64) / hd.to_f64
+        freq = pow_f64(rope_base, exp)
+        theta = tf * freq
+        c = cos_f64(theta)
+        s = sin_f64(theta)
+        if inverse
+          s = 0.0 - s
+        end
+        a = base[2 * i].to_f64
+        b = base[2 * i + 1].to_f64
+        base[2 * i] = (a * c - b * s).to_f32
+        base[2 * i + 1] = (a * s + b * c).to_f32
+        i += 1
+      end
+      h += 1
+    end
+    t += 1
+  end
+end
+
+@[nogc]
+def block_fwd(
+  x: Ptr[F32],
+  y_out: Ptr[F32],
+  params: Ptr[F32],
+  off: BlockOffsets,
+  act: Ptr[BlockAct],
+  scores_tmp: Ptr[F32],
+  seq_len: Usize,
+  dim: Usize,
+  heads: Usize,
+  ffn_dim: Usize,
+  rope_base: F64,
+  eps: F32
+) -> Void
+  td = seq_len * dim
+  hd = dim / heads
+  scale = 1.0 / sqrt_f64(hd.to_f64)
+
+  rmsnorm_fwd(x, &params[off.norm1], act.x1_hat.ptr_at(0), act.n1_out.ptr_at(0), act.inv_rms1.ptr_at(0), seq_len, dim, eps)
+
+  matmul_f32(act.n1_out.ptr_at(0), &params[off.wq], act.q.ptr_at(0), seq_len, dim, dim)
+  matmul_f32(act.n1_out.ptr_at(0), &params[off.wk], act.k.ptr_at(0), seq_len, dim, dim)
+  matmul_f32(act.n1_out.ptr_at(0), &params[off.wv], act.v.ptr_at(0), seq_len, dim, dim)
+
+  rope_apply_inplace(act.q.ptr_at(0), seq_len, dim, heads, rope_base, false)
+  rope_apply_inplace(act.k.ptr_at(0), seq_len, dim, heads, rope_base, false)
+
+  # Causal scaled dot-product attention per head.
+  h: Usize = 0
+  while h < heads
+    h_off = h * hd
+    p_head = act.probs.ptr_at(h * seq_len * seq_len)
+    t: Usize = 0
+    while t < seq_len
+      qt = act.q.ptr_at(t * dim + h_off)
+      prow = &p_head[t * seq_len]
+      max_s = 0.0
+      s: Usize = 0
+      while s <= t
+        ks = act.k.ptr_at(s * dim + h_off)
+        dot = 0.0
+        j: Usize = 0
+        while j < hd
+          dot += qt[j].to_f64 * ks[j].to_f64
+          j += 1
+        end
+        sc = dot * scale
+        scores_tmp[s] = sc.to_f32
+        if s == 0 or sc > max_s
+          max_s = sc
+        end
+        s += 1
+      end
+      denom = 0.0
+      s = 0
+      while s <= t
+        e = exp_f64(scores_tmp[s].to_f64 - max_s)
+        prow[s] = e.to_f32
+        denom += e
+        s += 1
+      end
+      inv_denom = 1.0 / denom
+      s = 0
+      while s <= t
+        prow[s] = (prow[s].to_f64 * inv_denom).to_f32
+        s += 1
+      end
+      while s < seq_len
+        prow[s] = 0.0.to_f32
+        s += 1
+      end
+
+      ct = act.ctx.ptr_at(t * dim + h_off)
+      j: Usize = 0
+      while j < hd
+        acc = 0.0
+        s = 0
+        while s <= t
+          acc += prow[s].to_f64 * act.v.at(s * dim + h_off + j).to_f64
+          s += 1
+        end
+        ct[j] = acc.to_f32
+        j += 1
+      end
+      t += 1
+    end
+    h += 1
+  end
+
+  # Output projection + first residual connection.
+  matmul_f32(act.ctx.ptr_at(0), &params[off.wo], act.h1.ptr_at(0), seq_len, dim, dim)
+  i: Usize = 0
+  while i < td
+    act.h1.set(i, (act.h1.at(i).to_f64 + x[i].to_f64).to_f32)
+    i += 1
+  end
+
+  # Second pre-norm + GELU MLP + second residual connection.
+  rmsnorm_fwd(act.h1.ptr_at(0), &params[off.norm2], act.x2_hat.ptr_at(0), act.n2_out.ptr_at(0), act.inv_rms2.ptr_at(0), seq_len, dim, eps)
+  matmul_f32(act.n2_out.ptr_at(0), &params[off.w1], act.ffn_pre.ptr_at(0), seq_len, dim, ffn_dim)
+  tf = seq_len * ffn_dim
+  i = 0
+  while i < tf
+    act.ffn_act.set(i, gelu_f32(act.ffn_pre.at(i)))
+    i += 1
+  end
+  matmul_f32(act.ffn_act.ptr_at(0), &params[off.w2], y_out, seq_len, ffn_dim, dim)
+  i = 0
+  while i < td
+    y_out[i] = (y_out[i].to_f64 + act.h1.at(i).to_f64).to_f32
+    i += 1
+  end
+end
+
+# Backward through one Transformer block.
+# Reads dy_in, accumulates into dx_out and grads.
+@[nogc]
+def block_bwd(
+  x: Ptr[F32],
+  dy_in: Ptr[F32],
+  dx_out: Ptr[F32],
+  params: Ptr[F32],
+  grads: Ptr[F32],
+  off: BlockOffsets,
+  act: Ptr[BlockAct],
+  sc: Ptr[BlockScratch],
+  seq_len: Usize,
+  dim: Usize,
+  heads: Usize,
+  ffn_dim: Usize,
+  rope_base: F64
+) -> Void
+  td = seq_len * dim
+  tf = seq_len * ffn_dim
+  hd = dim / heads
+  scale = 1.0 / sqrt_f64(hd.to_f64)
+
+  # Second residual: y = h1 + ffn_act @ w2.
+  copy_f32(sc.d_h1.ptr_at(0), dy_in, td)
+  zero_f32(sc.d_ffn_act.ptr_at(0), tf)
+  matmul_bwd_f32(act.ffn_act.ptr_at(0), &params[off.w2], dy_in, sc.d_ffn_act.ptr_at(0), &grads[off.w2], seq_len, ffn_dim, dim)
+
+  i: Usize = 0
+  while i < tf
+    sc.d_ffn_pre.set(i, (sc.d_ffn_act.at(i).to_f64 * gelu_grad_f64(act.ffn_pre.at(i).to_f64)).to_f32)
+    i += 1
+  end
+
+  zero_f32(sc.d_n2.ptr_at(0), td)
+  matmul_bwd_f32(act.n2_out.ptr_at(0), &params[off.w1], sc.d_ffn_pre.ptr_at(0), sc.d_n2.ptr_at(0), &grads[off.w1], seq_len, dim, ffn_dim)
+  rmsnorm_bwd(act.x2_hat.ptr_at(0), &params[off.norm2], act.inv_rms2.ptr_at(0), sc.d_n2.ptr_at(0), sc.d_h1.ptr_at(0), &grads[off.norm2], seq_len, dim)
+
+  # First residual: h1 = x + ctx @ wo.
+  add_scaled_f32(dx_out, sc.d_h1.ptr_at(0), 1.0.to_f32, td)
+  zero_f32(sc.d_ctx.ptr_at(0), td)
+  matmul_bwd_f32(act.ctx.ptr_at(0), &params[off.wo], sc.d_h1.ptr_at(0), sc.d_ctx.ptr_at(0), &grads[off.wo], seq_len, dim, dim)
+
+  # Causal attention backward.
+  zero_f32(sc.d_q.ptr_at(0), td)
+  zero_f32(sc.d_k.ptr_at(0), td)
+  zero_f32(sc.d_v.ptr_at(0), td)
+
+  h: Usize = 0
+  while h < heads
+    h_off = h * hd
+    p_head = act.probs.ptr_at(h * seq_len * seq_len)
+    t: Usize = 0
+    while t < seq_len
+      prow = &p_head[t * seq_len]
+      dct = sc.d_ctx.ptr_at(t * dim + h_off)
+      dot_pd = 0.0
+      s: Usize = 0
+      while s <= t
+        ps = prow[s].to_f64
+        vs = act.v.ptr_at(s * dim + h_off)
+        dvs = sc.d_v.ptr_at(s * dim + h_off)
+        dp_s = 0.0
+        j: Usize = 0
+        while j < hd
+          dcj = dct[j].to_f64
+          dp_s += dcj * vs[j].to_f64
+          dvs[j] = (dvs[j].to_f64 + ps * dcj).to_f32
+          j += 1
+        end
+        sc.d_p.set(s, dp_s.to_f32)
+        dot_pd += ps * dp_s
+        s += 1
+      end
+      qt = act.q.ptr_at(t * dim + h_off)
+      dqt = sc.d_q.ptr_at(t * dim + h_off)
+      s = 0
+      while s <= t
+        d_sc = prow[s].to_f64 * (sc.d_p.at(s).to_f64 - dot_pd) * scale
+        ks = act.k.ptr_at(s * dim + h_off)
+        dks = sc.d_k.ptr_at(s * dim + h_off)
+        j: Usize = 0
+        while j < hd
+          dqt[j] = (dqt[j].to_f64 + d_sc * ks[j].to_f64).to_f32
+          dks[j] = (dks[j].to_f64 + d_sc * qt[j].to_f64).to_f32
+          j += 1
+        end
+        s += 1
+      end
+      t += 1
+    end
+    h += 1
+  end
+
+  # Reverse RoPE rotations on dq and dk before linear input grads.
+  rope_apply_inplace(sc.d_q.ptr_at(0), seq_len, dim, heads, rope_base, true)
+  rope_apply_inplace(sc.d_k.ptr_at(0), seq_len, dim, heads, rope_base, true)
+
+  zero_f32(sc.d_n1.ptr_at(0), td)
+  matmul_bwd_f32(act.n1_out.ptr_at(0), &params[off.wq], sc.d_q.ptr_at(0), sc.d_n1.ptr_at(0), &grads[off.wq], seq_len, dim, dim)
+  matmul_bwd_f32(act.n1_out.ptr_at(0), &params[off.wk], sc.d_k.ptr_at(0), sc.d_n1.ptr_at(0), &grads[off.wk], seq_len, dim, dim)
+  matmul_bwd_f32(act.n1_out.ptr_at(0), &params[off.wv], sc.d_v.ptr_at(0), sc.d_n1.ptr_at(0), &grads[off.wv], seq_len, dim, dim)
+
+  rmsnorm_bwd(act.x1_hat.ptr_at(0), &params[off.norm1], act.inv_rms1.ptr_at(0), sc.d_n1.ptr_at(0), dx_out, &grads[off.norm1], seq_len, dim)
+end
+
+@[nogc]
+def block_offsets_build(dim: Usize, ffn_dim: Usize) -> BlockOffsets
+  off: Usize = 0
+  norm1 = off
+  off += dim
+  wq = off
+  off += dim * dim
+  wk = off
+  off += dim * dim
+  wv = off
+  off += dim * dim
+  wo = off
+  off += dim * dim
+  norm2 = off
+  off += dim
+  w1 = off
+  off += dim * ffn_dim
+  w2 = off
+  off += ffn_dim * dim
+  BlockOffsets.new(norm1, wq, wk, wv, wo, norm2, w1, w2, off)
+end
+
+@[nogc]
+def block_act_alloc(max_seq: Usize, dim: Usize, heads: Usize, ffn_dim: Usize) -> BlockAct
+  td = max_seq * dim
+  tf = max_seq * ffn_dim
+  htt = heads * max_seq * max_seq
+  BlockAct.new(
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(max_seq),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(htt),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(max_seq),
+    buf_f32_alloc(tf),
+    buf_f32_alloc(tf),
+    max_seq, dim, heads, ffn_dim
+  )
+end
+
+@[nogc]
+def block_scratch_alloc(max_seq: Usize, dim: Usize, ffn_dim: Usize) -> BlockScratch
+  td = max_seq * dim
+  tf = max_seq * ffn_dim
+  BlockScratch.new(
+    buf_f32_alloc(td),
+    buf_f32_alloc(tf),
+    buf_f32_alloc(tf),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(max_seq),
+    buf_f32_alloc(max_seq)
+  )
+end

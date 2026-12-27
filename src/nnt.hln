@@ -1,0 +1,850 @@
+# Neural Network of Transformers (Equations 1 and 2) with full BPTT backward pass.
+
+import math_ops
+import rng
+import tensor
+import config
+import transformer
+import channel
+
+struct NntModel
+  cfg: NntConfig
+  layout: ParamLayout
+  block_off: BlockOffsets
+  graph: ChannelGraph
+  params: BufF32
+  grads: BufF32
+
+  @[nogc]
+  mut def zero_grad() -> Void
+    @grads.zero()
+  end
+
+  @[nogc]
+  mut def free() -> Void
+    @graph.free()
+    @params.free()
+    @grads.free()
+  end
+end
+
+# Pre-allocated activation and gradient buffers for one forward/backward pass.
+# For synchronous mode: max_steps = 1, max_seq = sequence length, max_passes = P.
+# For time-stepped mode: max_steps = token count, max_seq = 2, max_passes = P per token.
+struct NntWorkspace
+  max_steps: Usize
+  max_seq: Usize
+  max_passes: Usize
+  n_cells: Usize
+  dim: Usize
+  heads: Usize
+  ffn_dim: Usize
+  output_dim: Usize
+  n_acts: Usize
+  acts: Slice[BlockAct]
+
+  e_in: BufF32
+  h_states: BufF32
+  u_states: BufF32
+  block_out_tmp: BufF32
+  inv_rms: BufF32
+  active_mask: Slice[U8]
+
+  top_mean: BufF32
+  top_hat: BufF32
+  top_normed: BufF32
+  final_inv_rms: BufF32
+  logits: BufF32
+
+  d_logits: BufF32
+  d_top_normed: BufF32
+  d_top_mean: BufF32
+  d_h_cur: BufF32
+  d_h_prev: BufF32
+  d_u: BufF32
+  d_block_out: BufF32
+  d_e_in: BufF32
+  d_mem_carry: BufF32
+  d_mem_next: BufF32
+  d_x_unused: BufF32
+
+  sc: BlockScratch
+
+  @[nogc]
+  def act_index(step: Usize, pass_idx: Usize, cell: Usize) -> Usize
+    (step * @max_passes + pass_idx) * @n_cells + cell
+  end
+
+  @[nogc]
+  def h_offset(step: Usize, pass_idx: Usize, cell: Usize, seq_len: Usize) -> Usize
+    td = seq_len * @dim
+    grid = @n_cells * td
+    (step * (@max_passes + 1) + pass_idx) * grid + cell * td
+  end
+
+  @[nogc]
+  def u_offset(step: Usize, pass_idx: Usize, cell: Usize, seq_len: Usize) -> Usize
+    td = seq_len * @dim
+    grid = @n_cells * td
+    (step * @max_passes + pass_idx) * grid + cell * td
+  end
+
+  @[nogc]
+  def inv_rms_offset(step: Usize, pass_idx: Usize, cell: Usize, seq_len: Usize) -> Usize
+    ((step * @max_passes + pass_idx) * @n_cells + cell) * seq_len
+  end
+
+  @[nogc]
+  mut def free() -> Void
+    i: Usize = 0
+    while i < @n_acts
+      @acts[i].free()
+      i += 1
+    end
+    if @n_acts > 0
+      Heap.free_slice(@acts)
+      Heap.free_slice(@active_mask)
+      @n_acts = 0
+    end
+    @e_in.free()
+    @h_states.free()
+    @u_states.free()
+    @block_out_tmp.free()
+    @inv_rms.free()
+    @top_mean.free()
+    @top_hat.free()
+    @top_normed.free()
+    @final_inv_rms.free()
+    @logits.free()
+    @d_logits.free()
+    @d_top_normed.free()
+    @d_top_mean.free()
+    @d_h_cur.free()
+    @d_h_prev.free()
+    @d_u.free()
+    @d_block_out.free()
+    @d_e_in.free()
+    @d_mem_carry.free()
+    @d_mem_next.free()
+    @d_x_unused.free()
+    @sc.free()
+  end
+end
+
+# Synchronous forward pass (Equations 1 and 2).
+# x: [seq_len * input_dim], writes ws.logits [seq_len * output_dim].
+@[nogc]
+def nnt_forward(
+  model: Ptr[NntModel],
+  ws: Ptr[NntWorkspace],
+  x: Ptr[F32],
+  seq_len: Usize,
+  n_passes: Usize
+) -> Void
+  nc = model.cfg.n_cells()
+  w = model.cfg.width
+  top_start = (model.cfg.layers - 1) * w
+  d = model.cfg.dim
+  td = seq_len * d
+  grid = nc * td
+  p_ptr = model.params.ptr_at(0)
+
+  # Embed input: E(x) = x @ W_in.
+  matmul_f32(x, &p_ptr[model.layout.in_proj_off], ws.e_in.ptr_at(0), seq_len, model.cfg.input_dim, d)
+
+  # Initialise H^0 = 0.
+  zero_f32(ws.h_states.ptr_at(0), grid)
+
+  p: Usize = 0
+  while p < n_passes
+    h_prev = ws.h_states.ptr_at(p * grid)
+    h_next = ws.h_states.ptr_at((p + 1) * grid)
+    u_cur = ws.u_states.ptr_at(p * grid)
+    channel_assemble_fwd(h_prev, ws.e_in.ptr_at(0), u_cur, p_ptr, model.cfg, model.layout, &model.graph, seq_len)
+
+    c: Usize = 0
+    while c < nc
+      uc = &u_cur[c * td]
+      hc_next = &h_next[c * td]
+      ir_ptr = ws.inv_rms.ptr_at(((p * nc) + c) * seq_len)
+      a_idx = ws.act_index(0, p, c)
+      is_active = true
+      if model.cfg.zero_state_guard
+        is_active = has_nonzero_f32(uc, td)
+      end
+      if is_active
+        ws.active_mask[a_idx] = 1
+        b_idx = model.cfg.block_for_cell(c)
+        b_off = model.layout.block_offset(b_idx)
+        block_fwd(
+          uc,
+          ws.block_out_tmp.ptr_at(0),
+          &p_ptr[b_off],
+          model.block_off,
+          &ws.acts.ptr[a_idx],
+          ws.sc.scores.ptr_at(0),
+          seq_len,
+          d,
+          model.cfg.heads,
+          model.cfg.ffn_dim,
+          model.cfg.rope_base,
+          model.cfg.norm_eps
+        )
+        unit_rms_fwd(ws.block_out_tmp.ptr_at(0), hc_next, ir_ptr, seq_len, d, model.cfg.norm_eps)
+      else
+        # Zero-state guard: leave output zero and block gradient flow.
+        ws.active_mask[a_idx] = 0
+        zero_f32(hc_next, td)
+        zero_f32(ir_ptr, seq_len)
+      end
+      c += 1
+    end
+    p += 1
+  end
+
+  # Top-layer mean readout + RMSNorm + linear output head.
+  h_final = ws.h_states.ptr_at(n_passes * grid)
+  inv_w = 1.0 / w.to_f64
+  k: Usize = 0
+  while k < td
+    acc = 0.0
+    col: Usize = 0
+    while col < w
+      acc += h_final[(top_start + col) * td + k].to_f64
+      col += 1
+    end
+    ws.top_mean.set(k, (acc * inv_w).to_f32)
+    k += 1
+  end
+  rmsnorm_fwd(
+    ws.top_mean.ptr_at(0),
+    &p_ptr[model.layout.final_norm_off],
+    ws.top_hat.ptr_at(0),
+    ws.top_normed.ptr_at(0),
+    ws.final_inv_rms.ptr_at(0),
+    seq_len,
+    d,
+    model.cfg.norm_eps
+  )
+  matmul_f32(
+    ws.top_normed.ptr_at(0),
+    &p_ptr[model.layout.out_proj_off],
+    ws.logits.ptr_at(0),
+    seq_len,
+    d,
+    model.cfg.output_dim
+  )
+end
+
+# Compute masked BCE-with-logits loss and write d_logits into ws.d_logits.
+@[nogc]
+def compute_bce_loss_and_grad(
+  logits: Ptr[F32],
+  targets: Ptr[F32],
+  token_mask: Ptr[U8],
+  d_logits: Ptr[F32],
+  seq_len: Usize,
+  output_dim: Usize
+) -> F64
+  n_bits: Usize = 0
+  t: Usize = 0
+  while t < seq_len
+    if token_mask[t] != 0
+      n_bits += output_dim
+    end
+    t += 1
+  end
+  if n_bits == 0
+    zero_f32(d_logits, seq_len * output_dim)
+    return 0.0
+  end
+  inv_n = 1.0 / n_bits.to_f64
+  loss_sum = 0.0
+  t = 0
+  while t < seq_len
+    row = t * output_dim
+    if token_mask[t] != 0
+      o: Usize = 0
+      while o < output_dim
+        z = logits[row + o].to_f64
+        y = targets[row + o].to_f64
+        loss_sum += bce_with_logits_f64(z, y)
+        d_logits[row + o] = ((sigmoid_f64(z) - y) * inv_n).to_f32
+        o += 1
+      end
+    else
+      o: Usize = 0
+      while o < output_dim
+        d_logits[row + o] = 0.0.to_f32
+        o += 1
+      end
+    end
+    t += 1
+  end
+  loss_sum * inv_n
+end
+
+# Backward pass through synchronous NNT given ws.d_logits. Accumulates into model.grads.
+@[nogc]
+def nnt_backward(
+  model: Ptr[NntModel],
+  ws: Ptr[NntWorkspace],
+  x: Ptr[F32],
+  seq_len: Usize,
+  n_passes: Usize
+) -> Void
+  nc = model.cfg.n_cells()
+  w = model.cfg.width
+  top_start = (model.cfg.layers - 1) * w
+  d = model.cfg.dim
+  td = seq_len * d
+  grid = nc * td
+  p_ptr = model.params.ptr_at(0)
+  g_ptr = model.grads.ptr_at(0)
+
+  # Readout head backward.
+  zero_f32(ws.d_top_normed.ptr_at(0), td)
+  matmul_bwd_f32(
+    ws.top_normed.ptr_at(0),
+    &p_ptr[model.layout.out_proj_off],
+    ws.d_logits.ptr_at(0),
+    ws.d_top_normed.ptr_at(0),
+    &g_ptr[model.layout.out_proj_off],
+    seq_len,
+    d,
+    model.cfg.output_dim
+  )
+  zero_f32(ws.d_top_mean.ptr_at(0), td)
+  rmsnorm_bwd(
+    ws.top_hat.ptr_at(0),
+    &p_ptr[model.layout.final_norm_off],
+    ws.final_inv_rms.ptr_at(0),
+    ws.d_top_normed.ptr_at(0),
+    ws.d_top_mean.ptr_at(0),
+    &g_ptr[model.layout.final_norm_off],
+    seq_len,
+    d
+  )
+
+  # Distribute top-layer mean gradient equally across top-layer cells.
+  zero_f32(ws.d_h_cur.ptr_at(0), grid)
+  inv_w = 1.0 / w.to_f64
+  col: Usize = 0
+  while col < w
+    dst = ws.d_h_cur.ptr_at((top_start + col) * td)
+    k: Usize = 0
+    while k < td
+      dst[k] = (ws.d_top_mean.at(k).to_f64 * inv_w).to_f32
+      k += 1
+    end
+    col += 1
+  end
+
+  zero_f32(ws.d_e_in.ptr_at(0), td)
+
+  # BPTT backwards through passes p = n_passes - 1 .. 0.
+  pi = n_passes.to_i64 - 1
+  while pi >= 0
+    p = pi.to_usize
+    h_prev = ws.h_states.ptr_at(p * grid)
+    h_next = ws.h_states.ptr_at((p + 1) * grid)
+    u_cur = ws.u_states.ptr_at(p * grid)
+
+    zero_f32(ws.d_u.ptr_at(0), grid)
+    zero_f32(ws.d_h_prev.ptr_at(0), grid)
+
+    c: Usize = 0
+    while c < nc
+      a_idx = ws.act_index(0, p, c)
+      if ws.active_mask[a_idx] != 0
+        uc = &u_cur[c * td]
+        hc_next = &h_next[c * td]
+        dhc = ws.d_h_cur.ptr_at(c * td)
+        duc = ws.d_u.ptr_at(c * td)
+        ir_ptr = ws.inv_rms.ptr_at(((p * nc) + c) * seq_len)
+
+        zero_f32(ws.d_block_out.ptr_at(0), td)
+        unit_rms_bwd(hc_next, ir_ptr, dhc, ws.d_block_out.ptr_at(0), seq_len, d)
+
+        b_idx = model.cfg.block_for_cell(c)
+        b_off = model.layout.block_offset(b_idx)
+        block_bwd(
+          uc,
+          ws.d_block_out.ptr_at(0),
+          duc,
+          &p_ptr[b_off],
+          &g_ptr[b_off],
+          model.block_off,
+          &ws.acts.ptr[a_idx],
+          &ws.sc,
+          seq_len,
+          d,
+          model.cfg.heads,
+          model.cfg.ffn_dim,
+          model.cfg.rope_base
+        )
+      end
+      c += 1
+    end
+
+    channel_assemble_bwd(
+      h_prev,
+      ws.d_u.ptr_at(0),
+      ws.d_h_prev.ptr_at(0),
+      ws.d_e_in.ptr_at(0),
+      p_ptr,
+      g_ptr,
+      model.cfg,
+      model.layout,
+      &model.graph,
+      seq_len
+    )
+    copy_f32(ws.d_h_cur.ptr_at(0), ws.d_h_prev.ptr_at(0), grid)
+    pi -= 1
+  end
+
+  # Input projection backward.
+  matmul_bwd_f32(x, &p_ptr[model.layout.in_proj_off], ws.d_e_in.ptr_at(0), ws.d_x_unused.ptr_at(0), &g_ptr[model.layout.in_proj_off], seq_len, model.cfg.input_dim, d)
+end
+
+# Forward + BCE loss + backward convenience helper for synchronous tasks.
+@[nogc]
+def nnt_fwd_bwd_bce(
+  model: Ptr[NntModel],
+  ws: Ptr[NntWorkspace],
+  x: Ptr[F32],
+  targets: Ptr[F32],
+  token_mask: Ptr[U8],
+  seq_len: Usize,
+  n_passes: Usize
+) -> F64
+  nnt_forward(model, ws, x, seq_len, n_passes)
+  loss = compute_bce_loss_and_grad(ws.logits.ptr_at(0), targets, token_mask, ws.d_logits.ptr_at(0), seq_len, model.cfg.output_dim)
+  nnt_backward(model, ws, x, seq_len, n_passes)
+  loss
+end
+
+# Time-stepped NNT forward (Table 3 parity architecture).
+# Reads one token per step (with seq_len = 2: [carried_memory, input_token]),
+# updates each cell's memory via learned projection of its normalised last-position state,
+# and writes final parity logit into out_logit[0].
+@[nogc]
+def nnt_parity_forward(
+  model: Ptr[NntModel],
+  ws: Ptr[NntWorkspace],
+  x_tokens: Ptr[F32],
+  n_tokens: Usize,
+  n_passes: Usize
+) -> F32
+  nc = model.cfg.n_cells()
+  w = model.cfg.width
+  top_start = (model.cfg.layers - 1) * w
+  d = model.cfg.dim
+  td = 2 * d
+  grid = nc * td
+  p_ptr = model.params.ptr_at(0)
+
+  # Embed all input tokens: [n_tokens, d].
+  s: Usize = 0
+  while s < n_tokens
+    es = ws.e_in.ptr_at(s * td)
+    zero_f32(es, d)
+    matmul_f32(&x_tokens[s * model.cfg.input_dim], &p_ptr[model.layout.in_proj_off], &es[d], 1, model.cfg.input_dim, d)
+    s += 1
+  end
+
+  # Run token steps sequentially.
+  s = 0
+  while s < n_tokens
+    h_base = ws.h_offset(s, 0, 0, 2)
+    h0 = ws.h_states.ptr_at(h_base)
+    if s == 0
+      # Copy learned initial memory into position 0 of each cell; zero position 1.
+      c: Usize = 0
+      while c < nc
+        copy_f32(&h0[c * td], &p_ptr[model.layout.mem_init_off + c * d], d)
+        zero_f32(&h0[c * td + d], d)
+        c += 1
+      end
+    else
+      # Project previous step's normalised last-position state into position 0.
+      h_prev_final = ws.h_states.ptr_at(ws.h_offset(s - 1, n_passes, 0, 2))
+      c: Usize = 0
+      while c < nc
+        w_mem = &p_ptr[model.layout.mem_proj_off + c * d * d]
+        last_pos = &h_prev_final[c * td + d]
+        matmul_f32(last_pos, w_mem, &h0[c * td], 1, d, d)
+        zero_f32(&h0[c * td + d], d)
+        c += 1
+      end
+    end
+
+    es = ws.e_in.ptr_at(s * td)
+    p: Usize = 0
+    while p < n_passes
+      h_prev = ws.h_states.ptr_at(ws.h_offset(s, p, 0, 2))
+      h_next = ws.h_states.ptr_at(ws.h_offset(s, p + 1, 0, 2))
+      u_cur = ws.u_states.ptr_at(ws.u_offset(s, p, 0, 2))
+      channel_assemble_fwd(h_prev, es, u_cur, p_ptr, model.cfg, model.layout, &model.graph, 2)
+
+      c: Usize = 0
+      while c < nc
+        uc = &u_cur[c * td]
+        hc_next = &h_next[c * td]
+        ir_ptr = ws.inv_rms.ptr_at(ws.inv_rms_offset(s, p, c, 2))
+        a_idx = ws.act_index(s, p, c)
+        is_active = true
+        if model.cfg.zero_state_guard
+          is_active = has_nonzero_f32(uc, td)
+        end
+        if is_active
+          ws.active_mask[a_idx] = 1
+          b_idx = model.cfg.block_for_cell(c)
+          b_off = model.layout.block_offset(b_idx)
+          block_fwd(
+            uc,
+            ws.block_out_tmp.ptr_at(0),
+            &p_ptr[b_off],
+            model.block_off,
+            &ws.acts.ptr[a_idx],
+            ws.sc.scores.ptr_at(0),
+            2,
+            d,
+            model.cfg.heads,
+            model.cfg.ffn_dim,
+            model.cfg.rope_base,
+            model.cfg.norm_eps
+          )
+          unit_rms_fwd(ws.block_out_tmp.ptr_at(0), hc_next, ir_ptr, 2, d, model.cfg.norm_eps)
+        else
+          ws.active_mask[a_idx] = 0
+          zero_f32(hc_next, td)
+          zero_f32(ir_ptr, 2)
+        end
+        c += 1
+      end
+      p += 1
+    end
+    s += 1
+  end
+
+  # Readout from top layer's last position on the final token step.
+  h_last = ws.h_states.ptr_at(ws.h_offset(n_tokens - 1, n_passes, 0, 2))
+  inv_w = 1.0 / w.to_f64
+  k: Usize = 0
+  while k < d
+    acc = 0.0
+    col: Usize = 0
+    while col < w
+      acc += h_last[(top_start + col) * td + d + k].to_f64
+      col += 1
+    end
+    ws.top_mean.set(k, (acc * inv_w).to_f32)
+    k += 1
+  end
+  rmsnorm_fwd(
+    ws.top_mean.ptr_at(0),
+    &p_ptr[model.layout.final_norm_off],
+    ws.top_hat.ptr_at(0),
+    ws.top_normed.ptr_at(0),
+    ws.final_inv_rms.ptr_at(0),
+    1,
+    d,
+    model.cfg.norm_eps
+  )
+  matmul_f32(
+    ws.top_normed.ptr_at(0),
+    &p_ptr[model.layout.out_proj_off],
+    ws.logits.ptr_at(0),
+    1,
+    d,
+    1
+  )
+  ws.logits.at(0)
+end
+
+# Time-stepped NNT forward + BCE loss + full BPTT backward over token steps and passes.
+@[nogc]
+def nnt_parity_fwd_bwd(
+  model: Ptr[NntModel],
+  ws: Ptr[NntWorkspace],
+  x_tokens: Ptr[F32],
+  target_bit: F32,
+  n_tokens: Usize,
+  n_passes: Usize
+) -> F64
+  logit = nnt_parity_forward(model, ws, x_tokens, n_tokens, n_passes)
+  z = logit.to_f64
+  y = target_bit.to_f64
+  loss = bce_with_logits_f64(z, y)
+  ws.d_logits.set(0, (sigmoid_f64(z) - y).to_f32)
+
+  nc = model.cfg.n_cells()
+  w = model.cfg.width
+  top_start = (model.cfg.layers - 1) * w
+  d = model.cfg.dim
+  td = 2 * d
+  grid = nc * td
+  p_ptr = model.params.ptr_at(0)
+  g_ptr = model.grads.ptr_at(0)
+
+  zero_f32(ws.d_top_normed.ptr_at(0), d)
+  matmul_bwd_f32(
+    ws.top_normed.ptr_at(0),
+    &p_ptr[model.layout.out_proj_off],
+    ws.d_logits.ptr_at(0),
+    ws.d_top_normed.ptr_at(0),
+    &g_ptr[model.layout.out_proj_off],
+    1,
+    d,
+    1
+  )
+  zero_f32(ws.d_top_mean.ptr_at(0), d)
+  rmsnorm_bwd(
+    ws.top_hat.ptr_at(0),
+    &p_ptr[model.layout.final_norm_off],
+    ws.final_inv_rms.ptr_at(0),
+    ws.d_top_normed.ptr_at(0),
+    ws.d_top_mean.ptr_at(0),
+    &g_ptr[model.layout.final_norm_off],
+    1,
+    d
+  )
+
+  zero_f32(ws.d_mem_carry.ptr_at(0), nc * d)
+  si = n_tokens.to_i64 - 1
+  while si >= 0
+    s = si.to_usize
+    zero_f32(ws.d_h_cur.ptr_at(0), grid)
+    if s == n_tokens - 1
+      inv_w = 1.0 / w.to_f64
+      col: Usize = 0
+      while col < w
+        dst = ws.d_h_cur.ptr_at((top_start + col) * td + d)
+        k: Usize = 0
+        while k < d
+          dst[k] = (ws.d_top_mean.at(k).to_f64 * inv_w).to_f32
+          k += 1
+        end
+        col += 1
+      end
+    else
+      # Add memory gradient flowing from step s+1 into last position (pos 1) of each cell.
+      c: Usize = 0
+      while c < nc
+        dst = ws.d_h_cur.ptr_at(c * td + d)
+        src = ws.d_mem_carry.ptr_at(c * d)
+        add_scaled_f32(dst, src, 1.0.to_f32, d)
+        c += 1
+      end
+    end
+
+    zero_f32(ws.d_e_in.ptr_at(0), td)
+    pi = n_passes.to_i64 - 1
+    while pi >= 0
+      p = pi.to_usize
+      h_prev = ws.h_states.ptr_at(ws.h_offset(s, p, 0, 2))
+      h_next = ws.h_states.ptr_at(ws.h_offset(s, p + 1, 0, 2))
+      u_cur = ws.u_states.ptr_at(ws.u_offset(s, p, 0, 2))
+
+      zero_f32(ws.d_u.ptr_at(0), grid)
+      zero_f32(ws.d_h_prev.ptr_at(0), grid)
+      c: Usize = 0
+      while c < nc
+        a_idx = ws.act_index(s, p, c)
+        if ws.active_mask[a_idx] != 0
+          uc = &u_cur[c * td]
+          hc_next = &h_next[c * td]
+          dhc = ws.d_h_cur.ptr_at(c * td)
+          duc = ws.d_u.ptr_at(c * td)
+          ir_ptr = ws.inv_rms.ptr_at(ws.inv_rms_offset(s, p, c, 2))
+
+          zero_f32(ws.d_block_out.ptr_at(0), td)
+          unit_rms_bwd(hc_next, ir_ptr, dhc, ws.d_block_out.ptr_at(0), 2, d)
+
+          b_idx = model.cfg.block_for_cell(c)
+          b_off = model.layout.block_offset(b_idx)
+          block_bwd(
+            uc,
+            ws.d_block_out.ptr_at(0),
+            duc,
+            &p_ptr[b_off],
+            &g_ptr[b_off],
+            model.block_off,
+            &ws.acts.ptr[a_idx],
+            &ws.sc,
+            2,
+            d,
+            model.cfg.heads,
+            model.cfg.ffn_dim,
+            model.cfg.rope_base
+          )
+        end
+        c += 1
+      end
+      channel_assemble_bwd(
+        h_prev,
+        ws.d_u.ptr_at(0),
+        ws.d_h_prev.ptr_at(0),
+        ws.d_e_in.ptr_at(0),
+        p_ptr,
+        g_ptr,
+        model.cfg,
+        model.layout,
+        &model.graph,
+        2
+      )
+      copy_f32(ws.d_h_cur.ptr_at(0), ws.d_h_prev.ptr_at(0), grid)
+      pi -= 1
+    end
+
+    # Input token embedding gradient (position 1 of d_e_in).
+    matmul_bwd_f32(
+      &x_tokens[s * model.cfg.input_dim],
+      &p_ptr[model.layout.in_proj_off],
+      ws.d_e_in.ptr_at(d),
+      ws.d_x_unused.ptr_at(0),
+      &g_ptr[model.layout.in_proj_off],
+      1,
+      model.cfg.input_dim,
+      d
+    )
+
+    if s == 0
+      c: Usize = 0
+      while c < nc
+        add_scaled_f32(&g_ptr[model.layout.mem_init_off + c * d], ws.d_h_cur.ptr_at(c * td), 1.0.to_f32, d)
+        c += 1
+      end
+    else
+      zero_f32(ws.d_mem_next.ptr_at(0), nc * d)
+      h_prev_final = ws.h_states.ptr_at(ws.h_offset(s - 1, n_passes, 0, 2))
+      c: Usize = 0
+      while c < nc
+        w_mem = &p_ptr[model.layout.mem_proj_off + c * d * d]
+        dw_mem = &g_ptr[model.layout.mem_proj_off + c * d * d]
+        last_pos = &h_prev_final[c * td + d]
+        matmul_bwd_f32(last_pos, w_mem, ws.d_h_cur.ptr_at(c * td), ws.d_mem_next.ptr_at(c * d), dw_mem, 1, d, d)
+        c += 1
+      end
+      copy_f32(ws.d_mem_carry.ptr_at(0), ws.d_mem_next.ptr_at(0), nc * d)
+    end
+    si -= 1
+  end
+
+  loss
+end
+
+@[nogc]
+def nnt_model_init(cfg: NntConfig, seed_val: U64) -> NntModel
+  layout = param_layout_build(cfg)
+  block_off = block_offsets_build(cfg.dim, cfg.ffn_dim)
+  graph = channel_graph_build(cfg)
+  params = buf_f32_alloc(layout.total_params)
+  grads = buf_f32_alloc(layout.total_params)
+  gen = rng_seed(seed_val)
+
+  # Input projection W_in: [input_dim, dim].
+  std_in = (1.0 / sqrt_f64(cfg.input_dim.to_f64)).to_f32
+  i: Usize = 0
+  while i < layout.in_proj_len
+    params.set(layout.in_proj_off + i, gen.next_normal_f32(std_in))
+    i += 1
+  end
+
+  # Transformer block(s).
+  b: Usize = 0
+  while b < layout.n_blocks
+    init_block_params(params.ptr_at(layout.block_offset(b)), block_off, cfg.dim, cfg.ffn_dim, &gen)
+    b += 1
+  end
+
+  # Communication channel (Equation 2).
+  init_channel_params(params.ptr_at(0), cfg, layout, &gen)
+
+  # Final RMSNorm gain = 1.0 and readout projection W_out.
+  i = 0
+  while i < layout.final_norm_len
+    params.set(layout.final_norm_off + i, 1.0.to_f32)
+    i += 1
+  end
+  std_out = (1.0 / sqrt_f64(cfg.dim.to_f64)).to_f32
+  i = 0
+  while i < layout.out_proj_len
+    params.set(layout.out_proj_off + i, gen.next_normal_f32(std_out))
+    i += 1
+  end
+
+  # Time-stepped parity per-cell initial memory and projection matrix.
+  if cfg.time_stepped
+    nc = cfg.n_cells()
+    d = cfg.dim
+    std_m = (1.0 / sqrt_f64(d.to_f64)).to_f32
+    init_len = nc * d
+    i = 0
+    while i < init_len
+      params.set(layout.mem_init_off + i, gen.next_normal_f32(0.05.to_f32))
+      i += 1
+    end
+    proj_len = nc * d * d
+    i = 0
+    while i < proj_len
+      params.set(layout.mem_proj_off + i, gen.next_normal_f32(std_m))
+      i += 1
+    end
+  end
+
+  NntModel.new(cfg, layout, block_off, graph, params, grads)
+end
+
+@[nogc]
+def nnt_workspace_alloc(cfg: NntConfig, max_seq: Usize, max_passes: Usize, max_steps: Usize = 1) -> NntWorkspace
+  nc = cfg.n_cells()
+  d = cfg.dim
+  h = cfg.heads
+  ffn = cfg.ffn_dim
+  od = cfg.output_dim
+  steps = max_usize(max_steps, 1)
+  td = max_seq * d
+  state_grid = nc * td
+  n_acts = steps * max_passes * nc
+  acts = Heap.alloc_slice[BlockAct](n_acts)
+  i: Usize = 0
+  while i < n_acts
+    acts[i] = block_act_alloc(max_seq, d, h, ffn)
+    i += 1
+  end
+  mask_n = max_usize(n_acts, 1)
+  mask = Heap.alloc_slice[U8](mask_n)
+  i = 0
+  while i < mask_n
+    mask[i] = 0
+    i += 1
+  end
+  NntWorkspace.new(
+    steps, max_seq, max_passes, nc, d, h, ffn, od, n_acts, acts,
+    buf_f32_alloc(steps * td),
+    buf_f32_alloc(steps * (max_passes + 1) * state_grid),
+    buf_f32_alloc(steps * max_passes * state_grid),
+    buf_f32_alloc(td),
+    buf_f32_alloc(steps * max_passes * nc * max_seq),
+    mask,
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(max_seq),
+    buf_f32_alloc(max_seq * od),
+    buf_f32_alloc(max_seq * od),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(state_grid),
+    buf_f32_alloc(state_grid),
+    buf_f32_alloc(state_grid),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(nc * d),
+    buf_f32_alloc(nc * d),
+    buf_f32_alloc(max_seq * cfg.input_dim),
+    block_scratch_alloc(max_seq, d, ffn)
+  )
+end

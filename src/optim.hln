@@ -1,0 +1,97 @@
+# AdamW optimizer with global L2 gradient norm clipping in pure @[nogc] H.
+
+import math_ops
+import tensor
+
+struct AdamW
+  m: BufF32
+  v: BufF32
+  n_params: Usize
+  lr: F64
+  beta1: F64
+  beta2: F64
+  eps: F64
+  weight_decay: F64
+  max_grad_norm: F64
+  step_count: U64
+
+  @[nogc]
+  mut def free() -> Void
+    @m.free()
+    @v.free()
+  end
+
+  @[nogc]
+  mut def step(params: Ptr[F32], grads: Ptr[F32]) -> F64
+    norm_sq = 0.0
+    i: Usize = 0
+    while i < @n_params
+      g = grads[i].to_f64
+      norm_sq += g * g
+      i += 1
+    end
+    grad_norm = sqrt_f64(norm_sq)
+    clip_scale = 1.0
+    if @max_grad_norm > 0.0 and grad_norm > @max_grad_norm
+      clip_scale = @max_grad_norm / (grad_norm + 0.000000000001)
+    end
+
+    @step_count += 1
+    b1_pow = pow_f64(@beta1, @step_count.to_f64)
+    b2_pow = pow_f64(@beta2, @step_count.to_f64)
+    bc1 = 1.0 - b1_pow
+    bc2 = 1.0 - b2_pow
+    one_m_b1 = 1.0 - @beta1
+    one_m_b2 = 1.0 - @beta2
+    decay_factor = 1.0 - @lr * @weight_decay
+
+    i = 0
+    while i < @n_params
+      g = grads[i].to_f64 * clip_scale
+      mi = @beta1 * @m.at(i).to_f64 + one_m_b1 * g
+      vi = @beta2 * @v.at(i).to_f64 + one_m_b2 * g * g
+      @m.set(i, mi.to_f32)
+      @v.set(i, vi.to_f32)
+      m_hat = mi / bc1
+      v_hat = vi / bc2
+      p_new = params[i].to_f64 * decay_factor - @lr * (m_hat / (sqrt_f64(v_hat) + @eps))
+      params[i] = p_new.to_f32
+      i += 1
+    end
+    grad_norm
+  end
+end
+
+@[nogc]
+def scale_grads(grads: Ptr[F32], n_params: Usize, scale: F32) -> Void
+  s = scale.to_f64
+  i: Usize = 0
+  while i < n_params
+    grads[i] = (grads[i].to_f64 * s).to_f32
+    i += 1
+  end
+end
+
+@[nogc]
+def adamw_init(
+  n_params: Usize,
+  lr: F64 = 0.001,
+  beta1: F64 = 0.9,
+  beta2: F64 = 0.999,
+  eps: F64 = 0.00000001,
+  weight_decay: F64 = 0.0001,
+  max_grad_norm: F64 = 50.0
+) -> AdamW
+  AdamW.new(
+    buf_f32_alloc(n_params),
+    buf_f32_alloc(n_params),
+    n_params,
+    lr,
+    beta1,
+    beta2,
+    eps,
+    weight_decay,
+    max_grad_norm,
+    0
+  )
+end

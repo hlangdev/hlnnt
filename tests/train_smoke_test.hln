@@ -1,0 +1,88 @@
+import test
+import math_ops
+import rng
+import config
+import nnt
+import optim
+import tasks
+
+def test_paper_preset_dimensions() -> Void
+  s_cfg = nnt_config_paper_sorting()
+  assert(s_cfg.validate() == nil, "paper sorting preset valid")
+  assert_eq_u64(s_cfg.n_cells().to_u64, 64, "paper sorting has 64 cells")
+  assert_eq_u64(s_cfg.n_blocks().to_u64, 1, "paper sorting shares 1 block")
+  assert_eq_u64(s_cfg.n_rank_edges().to_u64, 1344, "8x8 same/adjacent edges == 1344")
+
+  p_cfg = nnt_config_paper_parity()
+  assert(p_cfg.validate() == nil, "paper parity preset valid")
+  assert_eq_u64(p_cfg.n_cells().to_u64, 16, "paper parity has 16 cells")
+  assert_eq_u64(p_cfg.n_blocks().to_u64, 16, "paper parity has 16 separate blocks")
+end
+
+def test_sync_training_reduces_loss() -> Void
+  cfg = NntConfig.new(
+    2, 2, 8, 4, 16, 1, 3, 1, 2, 2,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.shared, ChannelKind.subspace,
+    true, false
+  )
+  model = nnt_model_init(cfg, 777)
+  opt = adamw_init(model.layout.total_params, 0.01, 0.9, 0.999, 0.00000001, 0.0, 50.0)
+  ws = nnt_workspace_alloc(cfg, 9, 2, 1)
+  ep = episode_alloc(9, 3, 1)
+  defer model.free()
+  defer opt.free()
+  defer ws.free()
+  defer ep.free()
+
+  # Fit a single fixed addition episode to verify optimization decreases loss sharply.
+  dgen = rng_seed(888)
+  fill_addition_episode(&ep, 4, &dgen)
+
+  model.zero_grad()
+  initial_loss = nnt_fwd_bwd_bce(&model, &ws, ep.x.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, 2)
+  assert(is_finite_f64(initial_loss), "initial loss finite")
+  final_loss = initial_loss
+  step: Usize = 0
+  while step < 25
+    model.zero_grad()
+    final_loss = nnt_fwd_bwd_bce(&model, &ws, ep.x.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, 2)
+    _ = opt.step(model.params.ptr_at(0), model.grads.ptr_at(0))
+    step += 1
+  end
+  assert(is_finite_f64(final_loss), "final loss finite")
+  assert(final_loss < initial_loss * 0.5, "sync NNT loss drops below half of initial")
+end
+
+def test_parity_training_reduces_loss() -> Void
+  cfg = NntConfig.new(
+    2, 2, 4, 2, 8, 1, 2, 1, 2, 2,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.shared, ChannelKind.subspace,
+    true, true
+  )
+  model = nnt_model_init(cfg, 999)
+  opt = adamw_init(model.layout.total_params, 0.02, 0.9, 0.999, 0.00000001, 0.0, 50.0)
+  ws = nnt_workspace_alloc(cfg, 2, 2, 5)
+  ep = episode_alloc(5, 2, 1)
+  defer model.free()
+  defer opt.free()
+  defer ws.free()
+  defer ep.free()
+
+  dgen = rng_seed(1111)
+  fill_parity_episode(&ep, 4, &dgen)
+
+  model.zero_grad()
+  initial_loss = nnt_parity_fwd_bwd(&model, &ws, ep.x.ptr_at(0), ep.target_parity, ep.seq_len, 2)
+  final_loss = initial_loss
+  step: Usize = 0
+  while step < 20
+    model.zero_grad()
+    final_loss = nnt_parity_fwd_bwd(&model, &ws, ep.x.ptr_at(0), ep.target_parity, ep.seq_len, 2)
+    _ = opt.step(model.params.ptr_at(0), model.grads.ptr_at(0))
+    step += 1
+  end
+  assert(is_finite_f64(final_loss), "parity final loss finite")
+  assert(final_loss < initial_loss * 0.5, "parity NNT loss drops below half of initial")
+end

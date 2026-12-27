@@ -1,0 +1,336 @@
+# Communication-subspace channel (Equations 1 and 2): scaled copies plus rank-r corrections.
+
+import math_ops
+import rng
+import config
+
+struct ChannelGraph
+  src: Slice[Usize]
+  dst: Slice[Usize]
+  n_edges: Usize
+  cap: Usize
+
+  @[nogc]
+  mut def free() -> Void
+    if @cap > 0
+      Heap.free_slice(@src)
+      Heap.free_slice(@dst)
+      @n_edges = 0
+      @cap = 0
+    end
+  end
+end
+
+# Initialise copy scalars a_ji (1 on self and below, 0 elsewhere),
+# random small V_ji, and zero U_ji so step 0 starts as a pure layered grid.
+@[nogc]
+def init_channel_params(
+  params: Ptr[F32],
+  cfg: NntConfig,
+  layout: ParamLayout,
+  gen: Ptr[Rng]
+) -> Void
+  n = cfg.n_cells()
+  dst: Usize = 0
+  while dst < n
+    below = cfg.cell_below(dst)
+    src: Usize = 0
+    while src < n
+      v: F32 = 0.0.to_f32
+      if src == dst
+        v = 1.0.to_f32
+      elsif below >= 0 and src == below.to_usize
+        v = 1.0.to_f32
+      end
+      params[layout.copy_off + dst * n + src] = v
+      src += 1
+    end
+    dst += 1
+  end
+  if layout.rank_half_len > 0
+    std = (1.0 / sqrt_f64(cfg.dim.to_f64)).to_f32
+    i: Usize = 0
+    while i < layout.rank_half_len
+      params[layout.rank_v_off + i] = gen.next_normal_f32(std)
+      params[layout.rank_u_off + i] = 0.0.to_f32
+      i += 1
+    end
+  end
+end
+
+# Assemble u_c^p for all cells from previous states H^p and optional bottom input E(x).
+# h_prev: [n_cells * seq_len * dim], e_in: [seq_len * dim], u_out: [n_cells * seq_len * dim].
+@[nogc]
+def channel_assemble_fwd(
+  h_prev: Ptr[F32],
+  e_in: Ptr[F32],
+  u_out: Ptr[F32],
+  params: Ptr[F32],
+  cfg: NntConfig,
+  layout: ParamLayout,
+  graph: Ptr[ChannelGraph],
+  seq_len: Usize
+) -> Void
+  n = cfg.n_cells()
+  d = cfg.dim
+  td = seq_len * d
+  r = cfg.rank
+
+  dst: Usize = 0
+  while dst < n
+    u_dst = &u_out[dst * td]
+    k: Usize = 0
+    while k < td
+      u_dst[k] = 0.0.to_f32
+      k += 1
+    end
+    if cfg.is_bottom(dst)
+      k = 0
+      while k < td
+        u_dst[k] = e_in[k]
+        k += 1
+      end
+    end
+    match cfg.channel
+    when ChannelKind.none
+      a_self = params[layout.copy_off + dst * n + dst].to_f64
+      h_self = &h_prev[dst * td]
+      k = 0
+      while k < td
+        u_dst[k] = (u_dst[k].to_f64 + a_self * h_self[k].to_f64).to_f32
+        k += 1
+      end
+      below = cfg.cell_below(dst)
+      if below >= 0
+        b_idx = below.to_usize
+        a_bel = params[layout.copy_off + dst * n + b_idx].to_f64
+        h_bel = &h_prev[b_idx * td]
+        k = 0
+        while k < td
+          u_dst[k] = (u_dst[k].to_f64 + a_bel * h_bel[k].to_f64).to_f32
+          k += 1
+        end
+      end
+    when ChannelKind.subspace
+      src: Usize = 0
+      while src < n
+        a_ji = params[layout.copy_off + dst * n + src].to_f64
+        if a_ji != 0.0
+          h_src = &h_prev[src * td]
+          k = 0
+          while k < td
+            u_dst[k] = (u_dst[k].to_f64 + a_ji * h_src[k].to_f64).to_f32
+            k += 1
+          end
+        end
+        src += 1
+      end
+    end
+    dst += 1
+  end
+
+  # Rank-r corrections: m_dst(t) += (h_src(t) @ V_e) @ U_e.
+  if graph.n_edges > 0 and r > 0
+    dr = d * r
+    e: Usize = 0
+    while e < graph.n_edges
+      src = graph.src[e]
+      dst = graph.dst[e]
+      h_src = &h_prev[src * td]
+      u_dst = &u_out[dst * td]
+      ve = &params[layout.rank_v_off + e * dr]
+      ue = &params[layout.rank_u_off + e * dr]
+      t: Usize = 0
+      while t < seq_len
+        hs = &h_src[t * d]
+        ud = &u_dst[t * d]
+        ri: Usize = 0
+        while ri < r
+          z = 0.0
+          ki: Usize = 0
+          while ki < d
+            z += hs[ki].to_f64 * ve[ki * r + ri].to_f64
+            ki += 1
+          end
+          if z != 0.0
+            ko: Usize = 0
+            while ko < d
+              ud[ko] = (ud[ko].to_f64 + z * ue[ri * d + ko].to_f64).to_f32
+              ko += 1
+            end
+          end
+          ri += 1
+        end
+        t += 1
+      end
+      e += 1
+    end
+  end
+end
+
+# Backward through channel_assemble_fwd.
+# Reads d_u, accumulates into d_h_prev, d_e_in, and grads.
+@[nogc]
+def channel_assemble_bwd(
+  h_prev: Ptr[F32],
+  d_u: Ptr[F32],
+  d_h_prev: Ptr[F32],
+  d_e_in: Ptr[F32],
+  params: Ptr[F32],
+  grads: Ptr[F32],
+  cfg: NntConfig,
+  layout: ParamLayout,
+  graph: Ptr[ChannelGraph],
+  seq_len: Usize
+) -> Void
+  n = cfg.n_cells()
+  d = cfg.dim
+  td = seq_len * d
+  r = cfg.rank
+
+  dst: Usize = 0
+  while dst < n
+    du_dst = &d_u[dst * td]
+    if cfg.is_bottom(dst)
+      k: Usize = 0
+      while k < td
+        d_e_in[k] = (d_e_in[k].to_f64 + du_dst[k].to_f64).to_f32
+        k += 1
+      end
+    end
+    match cfg.channel
+    when ChannelKind.none
+      a_idx = layout.copy_off + dst * n + dst
+      a_self = params[a_idx].to_f64
+      h_self = &h_prev[dst * td]
+      dh_self = &d_h_prev[dst * td]
+      da = 0.0
+      k: Usize = 0
+      while k < td
+        g = du_dst[k].to_f64
+        da += g * h_self[k].to_f64
+        dh_self[k] = (dh_self[k].to_f64 + a_self * g).to_f32
+        k += 1
+      end
+      grads[a_idx] = (grads[a_idx].to_f64 + da).to_f32
+      below = cfg.cell_below(dst)
+      if below >= 0
+        b_idx = below.to_usize
+        ba_idx = layout.copy_off + dst * n + b_idx
+        a_bel = params[ba_idx].to_f64
+        h_bel = &h_prev[b_idx * td]
+        dh_bel = &d_h_prev[b_idx * td]
+        db = 0.0
+        k = 0
+        while k < td
+          g = du_dst[k].to_f64
+          db += g * h_bel[k].to_f64
+          dh_bel[k] = (dh_bel[k].to_f64 + a_bel * g).to_f32
+          k += 1
+        end
+        grads[ba_idx] = (grads[ba_idx].to_f64 + db).to_f32
+      end
+    when ChannelKind.subspace
+      src: Usize = 0
+      while src < n
+        a_idx = layout.copy_off + dst * n + src
+        a_ji = params[a_idx].to_f64
+        h_src = &h_prev[src * td]
+        dh_src = &d_h_prev[src * td]
+        da = 0.0
+        k: Usize = 0
+        while k < td
+          g = du_dst[k].to_f64
+          da += g * h_src[k].to_f64
+          dh_src[k] = (dh_src[k].to_f64 + a_ji * g).to_f32
+          k += 1
+        end
+        grads[a_idx] = (grads[a_idx].to_f64 + da).to_f32
+        src += 1
+      end
+    end
+    dst += 1
+  end
+
+  if graph.n_edges > 0 and r > 0
+    dr = d * r
+    e: Usize = 0
+    while e < graph.n_edges
+      src = graph.src[e]
+      dst = graph.dst[e]
+      h_src = &h_prev[src * td]
+      dh_src = &d_h_prev[src * td]
+      du_dst = &d_u[dst * td]
+      ve = &params[layout.rank_v_off + e * dr]
+      ue = &params[layout.rank_u_off + e * dr]
+      dve = &grads[layout.rank_v_off + e * dr]
+      due = &grads[layout.rank_u_off + e * dr]
+      t: Usize = 0
+      while t < seq_len
+        hs = &h_src[t * d]
+        dhs = &dh_src[t * d]
+        dud = &du_dst[t * d]
+        ri: Usize = 0
+        while ri < r
+          z = 0.0
+          ki: Usize = 0
+          while ki < d
+            z += hs[ki].to_f64 * ve[ki * r + ri].to_f64
+            ki += 1
+          end
+          dz = 0.0
+          ko: Usize = 0
+          while ko < d
+            g = dud[ko].to_f64
+            dz += g * ue[ri * d + ko].to_f64
+            due[ri * d + ko] = (due[ri * d + ko].to_f64 + z * g).to_f32
+            ko += 1
+          end
+          ki = 0
+          while ki < d
+            g_h = dz * ve[ki * r + ri].to_f64
+            g_v = hs[ki].to_f64 * dz
+            dhs[ki] = (dhs[ki].to_f64 + g_h).to_f32
+            dve[ki * r + ri] = (dve[ki * r + ri].to_f64 + g_v).to_f32
+            ki += 1
+          end
+          ri += 1
+        end
+        t += 1
+      end
+      e += 1
+    end
+  end
+end
+
+@[nogc]
+def channel_graph_build(cfg: NntConfig) -> ChannelGraph
+  edges = cfg.n_rank_edges()
+  cap = max_usize(edges, 1)
+  src_sl = Heap.alloc_slice[Usize](cap)
+  dst_sl = Heap.alloc_slice[Usize](cap)
+  i: Usize = 0
+  while i < cap
+    src_sl[i] = 0
+    dst_sl[i] = 0
+    i += 1
+  end
+  if edges > 0
+    n = cfg.n_cells()
+    idx: Usize = 0
+    d: Usize = 0
+    while d < n
+      s: Usize = 0
+      while s < n
+        if cfg.is_rank_edge(s, d)
+          src_sl[idx] = s
+          dst_sl[idx] = d
+          idx += 1
+        end
+        s += 1
+      end
+      d += 1
+    end
+  end
+  ChannelGraph.new(src_sl, dst_sl, edges, cap)
+end

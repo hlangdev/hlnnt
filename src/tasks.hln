@@ -1,0 +1,318 @@
+# Synthetic length-generalisation tasks from Table 4 and Appendix C.1:
+# sorting, binary addition, list reversal, and time-stepped parity.
+
+import math_ops
+import rng
+import tensor
+import config
+
+struct AccStats
+  correct_bits: Usize
+  total_bits: Usize
+  all_correct: Bool
+
+  @[nogc]
+  def bit_accuracy() -> F64
+    if @total_bits == 0
+      return 0.0
+    end
+    @correct_bits.to_f64 / @total_bits.to_f64
+  end
+end
+
+struct Episode
+  x: BufF32
+  targets: BufF32
+  mask: Slice[U8]
+  seq_len: Usize
+  max_seq: Usize
+  input_dim: Usize
+  output_dim: Usize
+  target_parity: F32
+
+  @[nogc]
+  mut def clear() -> Void
+    @x.zero()
+    @targets.zero()
+    i: Usize = 0
+    while i < @max_seq
+      @mask[i] = 0
+      i += 1
+    end
+    @seq_len = 0
+    @target_parity = 0.0.to_f32
+  end
+
+  @[nogc]
+  mut def free() -> Void
+    @x.free()
+    @targets.free()
+    if @max_seq > 0
+      Heap.free_slice(@mask)
+      @max_seq = 0
+    end
+  end
+end
+
+@[nogc]
+def task_input_dim(task: TaskKind) -> Usize
+  match task
+  when TaskKind.sorting
+    6
+  when TaskKind.addition
+    3
+  when TaskKind.reversal
+    5
+  when TaskKind.parity
+    2
+  end
+end
+
+@[nogc]
+def task_output_dim(task: TaskKind) -> Usize
+  match task
+  when TaskKind.sorting
+    4
+  when TaskKind.addition
+    1
+  when TaskKind.reversal
+    4
+  when TaskKind.parity
+    1
+  end
+end
+
+@[nogc]
+def task_seq_len(task: TaskKind, n_items: Usize) -> Usize
+  match task
+  when TaskKind.sorting
+    n_items + 4
+  when TaskKind.addition
+    2 * n_items + 1
+  when TaskKind.reversal
+    2 * n_items
+  when TaskKind.parity
+    n_items + 1
+  end
+end
+
+# Sorting: N items with scalar priority in [0, 1] and 4-bit value,
+# followed by 4 output query slots expecting the 4 lowest-priority values in order.
+@[nogc]
+def fill_sorting_episode(ep: Ptr[Episode], n_items: Usize, gen: Ptr[Rng]) -> Void
+  ep.clear()
+  ep.seq_len = n_items + 4
+  order = Heap.alloc_slice[Usize](max_usize(n_items, 1))
+  priorities = Heap.alloc_slice[F32](max_usize(n_items, 1))
+  defer Heap.free_slice(order)
+  defer Heap.free_slice(priorities)
+
+  i: Usize = 0
+  while i < n_items
+    p = gen.next_f32()
+    priorities[i] = p
+    order[i] = i
+    row = i * 6
+    ep.x.set(row + 0, 0.0.to_f32)
+    ep.x.set(row + 1, p)
+    b: Usize = 0
+    while b < 4
+      ep.x.set(row + 2 + b, gen.next_bit())
+      b += 1
+    end
+    i += 1
+  end
+
+  # Stable insertion sort by ascending priority.
+  i = 1
+  while i < n_items
+    key_idx = order[i]
+    key_p = priorities[key_idx]
+    j = i.to_i64 - 1
+    while j >= 0 and priorities[order[j.to_usize]] > key_p
+      order[(j + 1).to_usize] = order[j.to_usize]
+      j -= 1
+    end
+    order[(j + 1).to_usize] = key_idx
+    i += 1
+  end
+
+  k: Usize = 0
+  while k < 4
+    pos = n_items + k
+    ep.x.set(pos * 6, 1.0.to_f32)
+    ep.mask[pos] = 1
+    if k < n_items
+      src_row = order[k] * 6
+      b: Usize = 0
+      while b < 4
+        ep.targets.set(pos * 4 + b, ep.x.at(src_row + 2 + b))
+        b += 1
+      end
+    end
+    k += 1
+  end
+end
+
+# Binary addition: two N-bit operands (LSB first), followed by N+1 output slots for the sum.
+@[nogc]
+def fill_addition_episode(ep: Ptr[Episode], n_bits: Usize, gen: Ptr[Rng]) -> Void
+  ep.clear()
+  ep.seq_len = 2 * n_bits + 1
+  carry: U32 = 0
+  i: Usize = 0
+  while i < n_bits
+    ba: U32 = 0
+    if gen.next_bit() > 0.5.to_f32
+      ba = 1
+    end
+    bb: U32 = 0
+    if gen.next_bit() > 0.5.to_f32
+      bb = 1
+    end
+    row = i * 3
+    ep.x.set(row + 0, 0.0.to_f32)
+    ep.x.set(row + 1, ba.to_f32)
+    ep.x.set(row + 2, bb.to_f32)
+
+    s = ba + bb + carry
+    sum_bit = (s & 1).to_f32
+    carry = s >> 1
+    out_pos = n_bits + i
+    ep.x.set(out_pos * 3, 1.0.to_f32)
+    ep.mask[out_pos] = 1
+    ep.targets.set(out_pos, sum_bit)
+    i += 1
+  end
+  final_pos = 2 * n_bits
+  ep.x.set(final_pos * 3, 1.0.to_f32)
+  ep.mask[final_pos] = 1
+  ep.targets.set(final_pos, carry.to_f32)
+end
+
+# List reversal: N items of 4 random bits, followed by N output slots in reverse order.
+@[nogc]
+def fill_reversal_episode(ep: Ptr[Episode], n_items: Usize, gen: Ptr[Rng]) -> Void
+  ep.clear()
+  ep.seq_len = 2 * n_items
+  i: Usize = 0
+  while i < n_items
+    row = i * 5
+    ep.x.set(row + 0, 0.0.to_f32)
+    b: Usize = 0
+    while b < 4
+      ep.x.set(row + 1 + b, gen.next_bit())
+      b += 1
+    end
+    i += 1
+  end
+
+  i = 0
+  while i < n_items
+    pos = n_items + i
+    src_row = (n_items - 1 - i) * 5
+    ep.x.set(pos * 5, 1.0.to_f32)
+    ep.mask[pos] = 1
+    b: Usize = 0
+    while b < 4
+      ep.targets.set(pos * 4 + b, ep.x.at(src_row + 1 + b))
+      b += 1
+    end
+    i += 1
+  end
+end
+
+# Parity: N random bits followed by a query token; target is XOR of all bits.
+@[nogc]
+def fill_parity_episode(ep: Ptr[Episode], n_bits: Usize, gen: Ptr[Rng]) -> Void
+  ep.clear()
+  ep.seq_len = n_bits + 1
+  xor_val: U32 = 0
+  i: Usize = 0
+  while i < n_bits
+    bit_u: U32 = 0
+    if gen.next_bit() > 0.5.to_f32
+      bit_u = 1
+    end
+    xor_val ^= bit_u
+    ep.x.set(i * 2 + 0, bit_u.to_f32)
+    ep.x.set(i * 2 + 1, 0.0.to_f32)
+    i += 1
+  end
+  q_pos = n_bits
+  ep.x.set(q_pos * 2 + 0, 0.0.to_f32)
+  ep.x.set(q_pos * 2 + 1, 1.0.to_f32)
+  ep.mask[q_pos] = 1
+  ep.targets.set(q_pos, xor_val.to_f32)
+  ep.target_parity = xor_val.to_f32
+end
+
+@[nogc]
+def fill_episode(task: TaskKind, ep: Ptr[Episode], n_items: Usize, gen: Ptr[Rng]) -> Void
+  match task
+  when TaskKind.sorting
+    fill_sorting_episode(ep, n_items, gen)
+  when TaskKind.addition
+    fill_addition_episode(ep, n_items, gen)
+  when TaskKind.reversal
+    fill_reversal_episode(ep, n_items, gen)
+  when TaskKind.parity
+    fill_parity_episode(ep, n_items, gen)
+  end
+end
+
+@[nogc]
+def eval_episode_bits(
+  logits: Ptr[F32],
+  targets: Ptr[F32],
+  token_mask: Ptr[U8],
+  seq_len: Usize,
+  output_dim: Usize
+) -> AccStats
+  correct: Usize = 0
+  total: Usize = 0
+  all_ok = true
+  t: Usize = 0
+  while t < seq_len
+    if token_mask[t] != 0
+      row = t * output_dim
+      o: Usize = 0
+      while o < output_dim
+        pred = 0.0.to_f32
+        if logits[row + o] >= 0.0.to_f32
+          pred = 1.0.to_f32
+        end
+        tgt = 0.0.to_f32
+        if targets[row + o] >= 0.5.to_f32
+          tgt = 1.0.to_f32
+        end
+        if pred == tgt
+          correct += 1
+        else
+          all_ok = false
+        end
+        total += 1
+        o += 1
+      end
+    end
+    t += 1
+  end
+  AccStats.new(correct, total, all_ok)
+end
+
+@[nogc]
+def episode_alloc(max_seq: Usize, input_dim: Usize, output_dim: Usize) -> Episode
+  ms = max_usize(max_seq, 1)
+  mask = Heap.alloc_slice[U8](ms)
+  i: Usize = 0
+  while i < ms
+    mask[i] = 0
+    i += 1
+  end
+  Episode.new(
+    buf_f32_alloc(ms * input_dim),
+    buf_f32_alloc(ms * output_dim),
+    mask,
+    0, ms, input_dim, output_dim, 0.0.to_f32
+  )
+end

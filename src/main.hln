@@ -1,0 +1,478 @@
+# CLI runner for hlnnt (Neural Network of Transformers in H).
+
+import env
+import args
+import str
+import math_ops
+import rng
+import tensor
+import config
+import transformer
+import channel
+import nnt
+import optim
+import tasks
+
+def parse_usize_opt(p: ArgParser, key: String, fallback: Usize) -> Usize
+  raw = p.get_opt(key)
+  if raw == nil
+    return fallback
+  end
+  val = str.parse_u64(raw)
+  if val == nil
+    return fallback
+  end
+  val.to_usize
+end
+
+def parse_u64_opt(p: ArgParser, key: String, fallback: U64) -> U64
+  raw = p.get_opt(key)
+  if raw == nil
+    return fallback
+  end
+  str.parse_u64(raw) ?? fallback
+end
+
+def parse_f64_decimal(s: String, fallback: F64) -> F64
+  if s.len == 0
+    return fallback
+  end
+  i: Usize = 0
+  neg = false
+  if s[0] == '-'
+    neg = true
+    i = 1
+  end
+  int_part = 0.0
+  frac_part = 0.0
+  frac_scale = 1.0
+  in_frac = false
+  saw_digit = false
+  while i < s.len
+    ch = s[i]
+    if ch == '.' and !in_frac
+      in_frac = true
+    elsif ch >= '0' and ch <= '9'
+      d = (ch - '0').to_f64
+      saw_digit = true
+      if in_frac
+        frac_scale *= 10.0
+        frac_part += d / frac_scale
+      else
+        int_part = int_part * 10.0 + d
+      end
+    else
+      return fallback
+    end
+    i += 1
+  end
+  if !saw_digit
+    return fallback
+  end
+  res = int_part + frac_part
+  if neg
+    return 0.0 - res
+  end
+  res
+end
+
+def fmt_f64_4(x: F64) -> String
+  if is_nan_f64(x)
+    return "nan"
+  end
+  v = x
+  sign = ""
+  if v < 0.0
+    sign = "-"
+    v = 0.0 - v
+  end
+  scaled = (v * 10000.0 + 0.5).to_i64
+  whole = scaled / 10000
+  frac = scaled % 10000
+  f0 = (frac / 1000) % 10
+  f1 = (frac / 100) % 10
+  f2 = (frac / 10) % 10
+  f3 = frac % 10
+  "#{sign}#{whole}.#{f0}#{f1}#{f2}#{f3}"
+end
+
+def fmt_pct_1(frac_val: F64) -> String
+  scaled = (frac_val * 1000.0 + 0.5).to_i64
+  whole = scaled / 10
+  tenth = scaled % 10
+  "#{whole}.#{tenth}%"
+end
+
+def parse_task(name: String) -> TaskKind?
+  if name == "sorting"
+    return TaskKind.sorting
+  elsif name == "addition"
+    return TaskKind.addition
+  elsif name == "reversal"
+    return TaskKind.reversal
+  elsif name == "parity"
+    return TaskKind.parity
+  end
+  nil
+end
+
+def task_name(task: TaskKind) -> String
+  match task
+  when TaskKind.sorting
+    "sorting"
+  when TaskKind.addition
+    "addition"
+  when TaskKind.reversal
+    "reversal"
+  when TaskKind.parity
+    "parity"
+  end
+end
+
+def parse_sharing(name: String) -> BlockSharing?
+  if name == "shared"
+    return BlockSharing.shared
+  elsif name == "separate"
+    return BlockSharing.separate
+  elsif name == "per_layer"
+    return BlockSharing.per_layer
+  end
+  nil
+end
+
+def sharing_name(s: BlockSharing) -> String
+  match s
+  when BlockSharing.shared
+    "shared"
+  when BlockSharing.separate
+    "separate"
+  when BlockSharing.per_layer
+    "per_layer"
+  end
+end
+
+def parse_channel(name: String) -> ChannelKind?
+  if name == "subspace"
+    return ChannelKind.subspace
+  elsif name == "none"
+    return ChannelKind.none
+  end
+  nil
+end
+
+def channel_name(c: ChannelKind) -> String
+  match c
+  when ChannelKind.subspace
+    "subspace"
+  when ChannelKind.none
+    "none"
+  end
+end
+
+def print_usage() -> Void
+  puts("hlnnt - Neural Network of Transformers in H")
+  puts("")
+  puts("Usage:")
+  puts("  hlnnt info [options]")
+  puts("  hlnnt train [options]")
+  puts("")
+  puts("Options:")
+  puts("  --task <sorting|addition|reversal|parity>  Task preset (default: sorting)")
+  puts("  --layers <N>           Grid layers L (default: 8)")
+  puts("  --width <N>            Grid width W (default: 8, or 2 for parity)")
+  puts("  --dim <N>              Cell width d (default: 16)")
+  puts("  --heads <N>            Attention heads (default: 4 if d%8==0 else 2)")
+  puts("  --rank <N>             Rank-r correction on same/adjacent edges (default: 1)")
+  puts("  --passes <N>           Max passes P (default: 12, or 8 for parity)")
+  puts("  --min-passes <N>       Min training passes (default: 9, or max if --passes set)")
+  puts("  --sharing <mode>       shared | separate | per_layer")
+  puts("  --channel <mode>       subspace | none")
+  puts("  --steps <N>            Optimizer steps (default: 20)")
+  puts("  --batch <N>            Episodes per step (default: 4)")
+  puts("  --lr <F>               AdamW learning rate (default: 0.001)")
+  puts("  --wd <F>               AdamW weight decay (default: 0.0001)")
+  puts("  --train-min <N>        Min training length (default: 4)")
+  puts("  --train-max <N>        Max training length (default: 8)")
+  puts("  --eval-len <N>         Held-out test length (default: 12)")
+  puts("  --eval-episodes <N>    Number of test episodes (default: 16)")
+  puts("  --seed <N>             PRNG seed (default: 42)")
+  puts("  --help                 Show this help")
+end
+
+def build_config_from_args(p: ArgParser, task: TaskKind) -> NntConfig
+  cfg = nnt_config_paper_sorting()
+  match task
+  when TaskKind.sorting
+    cfg = nnt_config_paper_sorting()
+  when TaskKind.addition
+    cfg = nnt_config_paper_addition()
+  when TaskKind.reversal
+    cfg = nnt_config_paper_reversal()
+  when TaskKind.parity
+    cfg = nnt_config_paper_parity()
+  end
+
+  cfg.layers = parse_usize_opt(p, "layers", cfg.layers)
+  cfg.width = parse_usize_opt(p, "width", cfg.width)
+  cfg.dim = parse_usize_opt(p, "dim", cfg.dim)
+  cfg.ffn_dim = 4 * cfg.dim
+  cfg.heads = parse_usize_opt(p, "heads", default_heads(cfg.dim))
+  cfg.rank = parse_usize_opt(p, "rank", cfg.rank)
+
+  max_p_raw = p.get_opt("passes")
+  if max_p_raw != nil
+    mp = parse_usize_opt(p, "passes", cfg.max_passes)
+    cfg.max_passes = mp
+    if p.get_opt("min-passes") == nil
+      cfg.min_passes = mp
+    end
+  end
+  cfg.min_passes = parse_usize_opt(p, "min-passes", cfg.min_passes)
+  if cfg.min_passes > cfg.max_passes
+    cfg.min_passes = cfg.max_passes
+  end
+
+  sh_raw = p.get_opt("sharing")
+  if sh_raw != nil
+    sh = parse_sharing(sh_raw)
+    if sh != nil
+      cfg.sharing = sh
+    end
+  end
+  ch_raw = p.get_opt("channel")
+  if ch_raw != nil
+    ch = parse_channel(ch_raw)
+    if ch != nil
+      cfg.channel = ch
+    end
+  end
+  cfg
+end
+
+def print_config_summary(task: TaskKind, cfg: NntConfig, layout: ParamLayout) -> Void
+  puts("task=#{task_name(task)} grid=#{cfg.layers}x#{cfg.width} cells=#{cfg.n_cells()} dim=#{cfg.dim} heads=#{cfg.heads} ffn=#{cfg.ffn_dim} rank=#{cfg.rank}")
+  puts("sharing=#{sharing_name(cfg.sharing)} (#{layout.n_blocks} blocks) channel=#{channel_name(cfg.channel)} passes=#{cfg.min_passes}..#{cfg.max_passes} time_stepped=#{cfg.time_stepped}")
+  puts("params_allocated=#{layout.total_params} params_active=#{layout.active_param_count(cfg)}")
+  puts("  in_proj=#{layout.in_proj_len} blocks=#{layout.n_blocks * layout.block_len} copy=#{layout.copy_len} rank_uv=#{2 * layout.rank_half_len} final_norm=#{layout.final_norm_len} out_proj=#{layout.out_proj_len} mem=#{layout.mem_len}")
+end
+
+def run_info(p: ArgParser, task: TaskKind) -> I32
+  cfg = build_config_from_args(p, task)
+  err = cfg.validate()
+  if err != nil
+    puts("error: #{err}")
+    return 1
+  end
+  layout = param_layout_build(cfg)
+  print_config_summary(task, cfg, layout)
+  0
+end
+
+def eval_sync(
+  model: Ptr[NntModel],
+  ws: Ptr[NntWorkspace],
+  task: TaskKind,
+  n_items: Usize,
+  n_episodes: Usize,
+  seed_val: U64
+) -> Void
+  gen = rng_seed(seed_val)
+  seq_len = task_seq_len(task, n_items)
+  ep = episode_alloc(seq_len, model.cfg.input_dim, model.cfg.output_dim)
+  defer ep.free()
+
+  loss_sum = 0.0
+  correct_bits: Usize = 0
+  total_bits: Usize = 0
+  seq_ok: Usize = 0
+  i: Usize = 0
+  while i < n_episodes
+    fill_episode(task, &ep, n_items, &gen)
+    nnt_forward(model, ws, ep.x.ptr_at(0), ep.seq_len, model.cfg.max_passes)
+    loss_sum += compute_bce_loss_and_grad(ws.logits.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ws.d_logits.ptr_at(0), ep.seq_len, model.cfg.output_dim)
+    st = eval_episode_bits(ws.logits.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, model.cfg.output_dim)
+    correct_bits += st.correct_bits
+    total_bits += st.total_bits
+    if st.all_correct
+      seq_ok += 1
+    end
+    i += 1
+  end
+
+  mean_loss = loss_sum / n_episodes.to_f64
+  bit_acc = 0.0
+  if total_bits > 0
+    bit_acc = correct_bits.to_f64 / total_bits.to_f64
+  end
+  seq_acc = seq_ok.to_f64 / n_episodes.to_f64
+  puts("eval N=#{n_items} episodes=#{n_episodes} loss=#{fmt_f64_4(mean_loss)} bit_acc=#{fmt_pct_1(bit_acc)} seq_acc=#{fmt_pct_1(seq_acc)}")
+end
+
+def eval_parity(
+  model: Ptr[NntModel],
+  ws: Ptr[NntWorkspace],
+  n_bits: Usize,
+  n_episodes: Usize,
+  seed_val: U64
+) -> Void
+  gen = rng_seed(seed_val)
+  seq_len = task_seq_len(TaskKind.parity, n_bits)
+  ep = episode_alloc(seq_len, model.cfg.input_dim, model.cfg.output_dim)
+  defer ep.free()
+
+  loss_sum = 0.0
+  correct: Usize = 0
+  i: Usize = 0
+  while i < n_episodes
+    fill_parity_episode(&ep, n_bits, &gen)
+    logit = nnt_parity_forward(model, ws, ep.x.ptr_at(0), ep.seq_len, model.cfg.max_passes)
+    z = logit.to_f64
+    y = ep.target_parity.to_f64
+    loss_sum += bce_with_logits_f64(z, y)
+    pred = 0.0.to_f32
+    if logit >= 0.0.to_f32
+      pred = 1.0.to_f32
+    end
+    if pred == ep.target_parity
+      correct += 1
+    end
+    i += 1
+  end
+  mean_loss = loss_sum / n_episodes.to_f64
+  acc = correct.to_f64 / n_episodes.to_f64
+  puts("eval L=#{n_bits} episodes=#{n_episodes} loss=#{fmt_f64_4(mean_loss)} acc=#{fmt_pct_1(acc)}")
+end
+
+def run_train(p: ArgParser, task: TaskKind) -> I32
+  cfg = build_config_from_args(p, task)
+  err = cfg.validate()
+  if err != nil
+    puts("error: #{err}")
+    return 1
+  end
+
+  steps = parse_usize_opt(p, "steps", 20)
+  batch = max_usize(parse_usize_opt(p, "batch", 4), 1)
+  lr_raw = p.get_opt("lr")
+  lr = 0.001
+  if lr_raw != nil
+    lr = parse_f64_decimal(lr_raw, lr)
+  end
+  wd_raw = p.get_opt("wd")
+  wd = 0.0001
+  if wd_raw != nil
+    wd = parse_f64_decimal(wd_raw, wd)
+  end
+  train_min = parse_usize_opt(p, "train-min", 4)
+  train_max = parse_usize_opt(p, "train-max", 8)
+  if train_max < train_min
+    train_max = train_min
+  end
+  eval_len = parse_usize_opt(p, "eval-len", 12)
+  eval_eps = max_usize(parse_usize_opt(p, "eval-episodes", 16), 1)
+  seed_val = parse_u64_opt(p, "seed", 42)
+
+  model = nnt_model_init(cfg, seed_val)
+  defer model.free()
+  print_config_summary(task, cfg, model.layout)
+
+  opt = adamw_init(model.layout.total_params, lr, 0.9, 0.999, 0.00000001, wd, 50.0)
+  defer opt.free()
+
+  max_n = eval_len
+  if train_max > max_n
+    max_n = train_max
+  end
+  max_seq = task_seq_len(task, max_n)
+  ws_seq = max_seq
+  ws_steps: Usize = 1
+  if cfg.time_stepped
+    ws_seq = 2
+    ws_steps = max_seq
+  end
+
+  ws = nnt_workspace_alloc(cfg, ws_seq, cfg.max_passes, ws_steps)
+  defer ws.free()
+
+  ep = episode_alloc(max_seq, cfg.input_dim, cfg.output_dim)
+  defer ep.free()
+
+  data_gen = rng_seed(seed_val ^ 0xA5A55A5A12345678.to_u64)
+  log_every = max_usize(steps / 5, 1)
+
+  s: Usize = 1
+  while s <= steps
+    model.zero_grad()
+    loss_sum = 0.0
+    b: Usize = 0
+    while b < batch
+      n_items = data_gen.uniform_usize(train_min, train_max)
+      n_passes = data_gen.uniform_usize(cfg.min_passes, cfg.max_passes)
+      fill_episode(task, &ep, n_items, &data_gen)
+      if cfg.time_stepped
+        loss_sum += nnt_parity_fwd_bwd(&model, &ws, ep.x.ptr_at(0), ep.target_parity, ep.seq_len, n_passes)
+      else
+        loss_sum += nnt_fwd_bwd_bce(&model, &ws, ep.x.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, n_passes)
+      end
+      b += 1
+    end
+    scale_grads(model.grads.ptr_at(0), model.layout.total_params, (1.0 / batch.to_f64).to_f32)
+    gnorm = opt.step(model.params.ptr_at(0), model.grads.ptr_at(0))
+    if s == 1 or s == steps or (s % log_every) == 0
+      mean_loss = loss_sum / batch.to_f64
+      puts("step=#{s}/#{steps} loss=#{fmt_f64_4(mean_loss)} grad_norm=#{fmt_f64_4(gnorm)}")
+    end
+    s += 1
+  end
+
+  if cfg.time_stepped
+    eval_parity(&model, &ws, train_max, eval_eps, seed_val + 1001)
+    if eval_len != train_max
+      eval_parity(&model, &ws, eval_len, eval_eps, seed_val + 2002)
+    end
+  else
+    eval_sync(&model, &ws, task, train_max, eval_eps, seed_val + 1001)
+    if eval_len != train_max
+      eval_sync(&model, &ws, task, eval_len, eval_eps, seed_val + 2002)
+    end
+  end
+  0
+end
+
+def main() -> I32
+  argv = env.args()
+  p = ArgParser.new()
+  p.register_flag("help")
+  p.register_flag("h")
+  p.parse(argv, 1)
+
+  if p.has_flag("help") or p.has_flag("h")
+    print_usage()
+    return 0
+  end
+
+  cmd = "info"
+  if p.positionals.len > 0
+    cmd = p.positionals[0]
+  end
+
+  task_raw = p.get_opt_or("task", "sorting")
+  task_opt = parse_task(task_raw)
+  if task_opt == nil
+    puts("error: unknown task '#{task_raw}'")
+    return 1
+  end
+
+  if cmd == "info"
+    return run_info(p, task_opt)
+  elsif cmd == "train"
+    return run_train(p, task_opt)
+  elsif cmd == "help"
+    print_usage()
+    return 0
+  end
+
+  puts("error: unknown command '#{cmd}'")
+  print_usage()
+  1
+end

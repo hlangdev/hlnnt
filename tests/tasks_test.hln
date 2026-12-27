@@ -1,0 +1,121 @@
+import test
+import rng
+import config
+import tasks
+
+def test_sorting_targets() -> Void
+  gen = rng_seed(12)
+  ep = episode_alloc(12, 6, 4)
+  defer ep.free()
+  fill_sorting_episode(&ep, 8, &gen)
+  assert_eq_u64(ep.seq_len.to_u64, 12, "sorting seq_len == N+4")
+  # Verify selected 4 priorities are non-decreasing and cover the minimum 4 values.
+  seen = [false, false, false, false, false, false, false, false]
+  last_p = -1.0
+  k: Usize = 0
+  while k < 4
+    pos = 8 + k
+    assert_eq_i64(ep.mask[pos].to_i64, 1, "query slot masked")
+    assert(ep.x.at(pos * 6) == 1.0.to_f32, "query marker set")
+    matched = false
+    i: Usize = 0
+    while i < 8
+      if !seen[i]
+        eq = true
+        b: Usize = 0
+        while b < 4
+          if ep.x.at(i * 6 + 2 + b) != ep.targets.at(pos * 4 + b)
+            eq = false
+          end
+          b += 1
+        end
+        if eq
+          p = ep.x.at(i * 6 + 1).to_f64
+          assert(p >= last_p, "sorting priority non-decreasing")
+          last_p = p
+          seen[i] = true
+          matched = true
+          break
+        end
+      end
+      i += 1
+    end
+    assert(matched, "target matches an input item")
+    k += 1
+  end
+  i: Usize = 0
+  while i < 8
+    if !seen[i]
+      assert(ep.x.at(i * 6 + 1).to_f64 >= last_p, "unselected item priority >= 4th lowest")
+    end
+    i += 1
+  end
+end
+
+def test_addition_targets() -> Void
+  gen = rng_seed(34)
+  n_bits: Usize = 8
+  ep = episode_alloc(2 * n_bits + 1, 3, 1)
+  defer ep.free()
+  fill_addition_episode(&ep, n_bits, &gen)
+  assert_eq_u64(ep.seq_len.to_u64, 17, "addition seq_len == 2N+1")
+  a: U64 = 0
+  b: U64 = 0
+  sum: U64 = 0
+  i: Usize = 0
+  while i < n_bits
+    if ep.x.at(i * 3 + 1) > 0.5.to_f32
+      a |= 1.to_u64 << i.to_u64
+    end
+    if ep.x.at(i * 3 + 2) > 0.5.to_f32
+      b |= 1.to_u64 << i.to_u64
+    end
+    if ep.targets.at(n_bits + i) > 0.5.to_f32
+      sum |= 1.to_u64 << i.to_u64
+    end
+    i += 1
+  end
+  if ep.targets.at(2 * n_bits) > 0.5.to_f32
+    sum |= 1.to_u64 << n_bits.to_u64
+  end
+  assert_eq_u64(sum, a + b, "addition target equals a + b")
+end
+
+def test_reversal_targets() -> Void
+  gen = rng_seed(56)
+  n: Usize = 6
+  ep = episode_alloc(2 * n, 5, 4)
+  defer ep.free()
+  fill_reversal_episode(&ep, n, &gen)
+  assert_eq_u64(ep.seq_len.to_u64, 12, "reversal seq_len == 2N")
+  i: Usize = 0
+  while i < n
+    src = (n - 1 - i) * 5 + 1
+    dst = (n + i) * 4
+    b: Usize = 0
+    while b < 4
+      assert(ep.x.at(src + b) == ep.targets.at(dst + b), "reversal bit matches")
+      b += 1
+    end
+    i += 1
+  end
+end
+
+def test_parity_targets() -> Void
+  gen = rng_seed(78)
+  n: Usize = 10
+  ep = episode_alloc(n + 1, 2, 1)
+  defer ep.free()
+  fill_parity_episode(&ep, n, &gen)
+  ones: Usize = 0
+  i: Usize = 0
+  while i < n
+    if ep.x.at(i * 2) > 0.5.to_f32
+      ones += 1
+    end
+    i += 1
+  end
+  expected = (ones % 2).to_f32
+  assert(ep.target_parity == expected, "parity target matches XOR")
+  assert(ep.targets.at(n) == expected, "parity query target slot matches")
+end
