@@ -6,8 +6,3 @@ opt = 3
 
 [dependencies]
 hlgpu = { github = "hlangdev/hllibs", tag = "v0.5.5", subdir = "hlgpu" }
-hltensor = { github = "hlangdev/hllibs", tag = "v0.5.5", subdir = "hltensor" }
-
-[patch]
-hlgpu = "../hllibs/hlgpu"
-hltensor = "../hllibs/hltensor"

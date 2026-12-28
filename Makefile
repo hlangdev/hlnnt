@@ -6,8 +6,7 @@ BUILD_DIR ?= build
 BIN := $(BUILD_DIR)/hlnnt
 LIB_MODULES := src/math_ops.hln src/rng.hln src/tensor.hln src/config.hln \
   src/transformer.hln src/channel.hln src/nnt.hln src/looped.hln \
-  src/optim.hln src/tasks.hln src/gpu_kernels.hln src/gpu_train.hln \
-  src/sft_data.hln src/lora_train.hln src/showcase.hln
+  src/optim.hln src/tasks.hln src/gpu_kernels.hln src/gpu_train.hln src/showcase.hln
 
 .PHONY: all build test check check-hv demo clean
 
