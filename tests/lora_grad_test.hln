@@ -1,0 +1,781 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# End-to-end GPU numerical tests for the pure-H Vulkan LoRA trainer:
+#   1. Live RoPE forward + backward round-trip (standard & NeoX).
+#   2. Step-0 CPU reference parity on a 2-layer GQA + QKV-bias + SwiGLU model.
+#   3. Central finite-difference gradient check on all 7 LoRA targets across both layers
+#      (including ignore_index = -100 assistant masking).
+#   4. 1-batch AdamW overfit loss drop + .safetensors export/load round-trip.
+#   5. 256-dim Q4_K_REP quantized base forward/backward finite-diff check.
+
+import test
+import "std/fs" as fs
+import "hlgpu/device"
+import "hlgpu/kernels_train"
+import "hltensor/gpu" as hltgpu
+import "hltensor/gpu_prefill" as hltpf
+import "hltensor/lora" as hltlora
+import "hltensor/model" as hltm
+import "hltensor/quant" as hltq
+import "hltensor/weights" as hltw
+import math_ops
+import rng
+import lora_train
+
+priv def make_f32_slice(n: Usize, gen: Ptr[Rng], std_val: F32) -> Slice[F32]
+  s = Heap.alloc_slice[F32](n)
+  i: Usize = 0
+  while i < n
+    s[i] = gen.next_normal_f32(std_val)
+    i += 1
+  end
+  s
+end
+
+priv def make_ones_slice(n: Usize, gen: Ptr[Rng]) -> Slice[F32]
+  s = Heap.alloc_slice[F32](n)
+  i: Usize = 0
+  while i < n
+    s[i] = 0.8.to_f32 + 0.4.to_f32 * gen.next_f32()
+    i += 1
+  end
+  s
+end
+
+priv def make_linear_f32(rows: Usize, cols: Usize, gen: Ptr[Rng], std_val: F32) -> hltm.LinearStorage
+  w = make_f32_slice(rows * cols, gen, std_val)
+  hltm.LinearStorage.new(w, Heap.alloc_slice[U8](0), rows, cols, hltq.gemv_mode_f32)
+end
+
+priv def make_linear_q4k_rep(rows: Usize, cols: Usize, gen: Ptr[Rng], std_val: F32) -> hltm.LinearStorage
+  w_f32 = make_f32_slice(rows * cols, gen, std_val)
+  defer Heap.free_slice(w_f32)
+  n_elems = rows * cols
+  n_blks = n_elems / 256
+  q_bytes = n_blks * hltq.q4k_block_bytes
+  q_raw = Heap.alloc_slice[U8](q_bytes)
+  q_rep = Heap.alloc_slice[U8](q_bytes)
+  defer Heap.free_slice(q_raw)
+  _ = hltq.quantize_q4_k(w_f32.ptr, n_elems, q_raw.ptr)
+  _ = hltq.repack_q4_k(q_raw.ptr, n_elems, q_rep.ptr)
+  hltm.LinearStorage.new(Heap.alloc_slice[F32](0), q_rep, rows, cols, hltq.gemv_mode_q4k_rep)
+end
+
+priv def make_linear(rows: Usize, cols: Usize, gen: Ptr[Rng], std_val: F32, use_q4: Bool) -> hltm.LinearStorage
+  if use_q4
+    return make_linear_q4k_rep(rows, cols, gen, std_val)
+  end
+  make_linear_f32(rows, cols, gen, std_val)
+end
+
+priv def build_synthetic_model(
+  dim: Usize,
+  hdim: Usize,
+  n_layers: Usize,
+  nh: Usize,
+  nkv: Usize,
+  vocab: Usize,
+  use_q4: Bool,
+  seed_val: U64
+) -> hltw.TransformerWeights
+  gen = rng_seed(seed_val)
+  cfg = hltm.TransformerConfig.new(
+    dim, hdim, n_layers, nh, nkv, 64, vocab,
+    10000.0, 0.00001, true, 0, 0, 1.0, 1.0, 0.0, false, false, false
+  )
+  meta = hltw.CheckpointMeta.new(cfg, "qwen2", false, 0, Array[Usize].new())
+  embed = make_f32_slice(vocab * dim, &gen, 0.3.to_f32)
+  layers = Array[hltm.TransformerLayerWeights].new()
+  w_std = (0.35 / math_ops.sqrt_f64(dim.to_f64)).to_f32
+  h_std = (0.35 / math_ops.sqrt_f64(hdim.to_f64)).to_f32
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+
+  li: Usize = 0
+  while li < n_layers
+    an = make_ones_slice(dim, &gen)
+    fn_w = make_ones_slice(dim, &gen)
+    wq = make_linear(q_dim, dim, &gen, w_std, use_q4)
+    wk = make_linear(kv_dim, dim, &gen, w_std, use_q4)
+    wv = make_linear(kv_dim, dim, &gen, w_std, use_q4)
+    wo = make_linear(dim, q_dim, &gen, w_std, use_q4)
+    w1 = make_linear(hdim, dim, &gen, w_std, use_q4)
+    w3 = make_linear(hdim, dim, &gen, w_std, use_q4)
+    w2 = make_linear(dim, hdim, &gen, h_std, use_q4)
+    lw = hltm.TransformerLayerWeights.new(an, fn_w, wq, wk, wv, wo, w1, w3, w2)
+    bq = make_f32_slice(q_dim, &gen, 0.05.to_f32)
+    bk = make_f32_slice(kv_dim, &gen, 0.05.to_f32)
+    bv = make_f32_slice(kv_dim, &gen, 0.05.to_f32)
+    lw.set_qkv_bias(bq, bk, bv)
+    layers.push(lw)
+    li += 1
+  end
+
+  out_norm = make_ones_slice(dim, &gen)
+  lm_head = make_linear(vocab, dim, &gen, (1.5 / math_ops.sqrt_f64(dim.to_f64)).to_f32, use_q4)
+  qmode = hltq.gemv_mode_f32
+  if use_q4
+    qmode = hltq.gemv_mode_q4k_rep
+  end
+  hltw.TransformerWeights.new(meta, embed, layers, out_norm, lm_head, qmode, 0)
+end
+
+# Pure CPU FP64-accumulated reference forward loss matching Qwen2 math.
+priv def cpu_ref_loss(
+  w: hltw.TransformerWeights,
+  x_in: Ptr[F32],
+  targets: Ptr[I32],
+  m: Usize
+) -> F64
+  cfg = w.cfg()
+  dim = cfg.dim
+  hdim = cfg.hidden_dim
+  nh = cfg.n_heads
+  nkv = cfg.n_kv_heads
+  hd = cfg.head_dim()
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+  vocab = cfg.vocab_size
+  eps = cfg.rms_norm_eps
+  theta = cfg.rope_theta
+  kv_mul = nh / nkv
+  sc = 1.0 / math_ops.sqrt_f64(hd.to_f64)
+
+  x = Heap.alloc_slice[F32](m * dim)
+  xb = Heap.alloc_slice[F32](m * dim)
+  xm = Heap.alloc_slice[F32](m * dim)
+  q = Heap.alloc_slice[F32](m * q_dim)
+  k = Heap.alloc_slice[F32](m * kv_dim)
+  v = Heap.alloc_slice[F32](m * kv_dim)
+  ao = Heap.alloc_slice[F32](m * q_dim)
+  g = Heap.alloc_slice[F32](m * hdim)
+  u = Heap.alloc_slice[F32](m * hdim)
+  sw = Heap.alloc_slice[F32](m * hdim)
+  logits = Heap.alloc_slice[F32](vocab)
+  defer Heap.free_slice(x)
+  defer Heap.free_slice(xb)
+  defer Heap.free_slice(xm)
+  defer Heap.free_slice(q)
+  defer Heap.free_slice(k)
+  defer Heap.free_slice(v)
+  defer Heap.free_slice(ao)
+  defer Heap.free_slice(g)
+  defer Heap.free_slice(u)
+  defer Heap.free_slice(sw)
+  defer Heap.free_slice(logits)
+
+  i: Usize = 0
+  while i < m * dim
+    x[i] = x_in[i]
+    i += 1
+  end
+
+  li: Usize = 0
+  while li < w.layers.len
+    lw = w.layers[li]
+    # Attn RMSNorm
+    t: Usize = 0
+    while t < m
+      ss: F64 = 0.0
+      c: Usize = 0
+      while c < dim
+        val = x[t * dim + c].to_f64
+        ss += val * val
+        c += 1
+      end
+      ir = 1.0 / math_ops.sqrt_f64(ss / dim.to_f64 + eps)
+      c = 0
+      while c < dim
+        xb[t * dim + c] = (x[t * dim + c].to_f64 * ir * lw.attn_norm[c].to_f64).to_f32
+        c += 1
+      end
+      t += 1
+    end
+    # QKV + bias
+    t = 0
+    while t < m
+      r: Usize = 0
+      while r < q_dim
+        s = lw.bq[r].to_f64
+        c: Usize = 0
+        while c < dim
+          s += lw.wq.f32_data[r * dim + c].to_f64 * xb[t * dim + c].to_f64
+          c += 1
+        end
+        q[t * q_dim + r] = s.to_f32
+        r += 1
+      end
+      r = 0
+      while r < kv_dim
+        sk = lw.bk[r].to_f64
+        sv = lw.bv[r].to_f64
+        c: Usize = 0
+        while c < dim
+          xv = xb[t * dim + c].to_f64
+          sk += lw.wk.f32_data[r * dim + c].to_f64 * xv
+          sv += lw.wv.f32_data[r * dim + c].to_f64 * xv
+          c += 1
+        end
+        k[t * kv_dim + r] = sk.to_f32
+        v[t * kv_dim + r] = sv.to_f32
+        r += 1
+      end
+      t += 1
+    end
+    # NeoX RoPE
+    half = hd / 2
+    t = 0
+    while t < m
+      h: Usize = 0
+      while h < nh
+        p: Usize = 0
+        while p < half
+          ang = t.to_f64 / math_ops.pow_f64(theta, (p * 2).to_f64 / hd.to_f64)
+          cs = math_ops.cos_f64(ang)
+          sn = math_ops.sin_f64(ang)
+          i0 = t * q_dim + h * hd + p
+          i1 = i0 + half
+          v0 = q[i0].to_f64
+          v1 = q[i1].to_f64
+          q[i0] = (v0 * cs - v1 * sn).to_f32
+          q[i1] = (v0 * sn + v1 * cs).to_f32
+          p += 1
+        end
+        h += 1
+      end
+      h = 0
+      while h < nkv
+        p: Usize = 0
+        while p < half
+          ang = t.to_f64 / math_ops.pow_f64(theta, (p * 2).to_f64 / hd.to_f64)
+          cs = math_ops.cos_f64(ang)
+          sn = math_ops.sin_f64(ang)
+          i0 = t * kv_dim + h * hd + p
+          i1 = i0 + half
+          v0 = k[i0].to_f64
+          v1 = k[i1].to_f64
+          k[i0] = (v0 * cs - v1 * sn).to_f32
+          k[i1] = (v0 * sn + v1 * cs).to_f32
+          p += 1
+        end
+        h += 1
+      end
+      t += 1
+    end
+    # Causal GQA Attention
+    t = 0
+    while t < m
+      h: Usize = 0
+      while h < nh
+        kvh = h / kv_mul
+        mx = -1000000000.0
+        kt: Usize = 0
+        while kt <= t
+          dot: F64 = 0.0
+          d: Usize = 0
+          while d < hd
+            dot += q[t * q_dim + h * hd + d].to_f64 * k[kt * kv_dim + kvh * hd + d].to_f64
+            d += 1
+          end
+          s = dot * sc
+          if s > mx
+            mx = s
+          end
+          kt += 1
+        end
+        se: F64 = 0.0
+        d: Usize = 0
+        while d < hd
+          ao[t * q_dim + h * hd + d] = 0.0.to_f32
+          d += 1
+        end
+        kt = 0
+        while kt <= t
+          dot: F64 = 0.0
+          d = 0
+          while d < hd
+            dot += q[t * q_dim + h * hd + d].to_f64 * k[kt * kv_dim + kvh * hd + d].to_f64
+            d += 1
+          end
+          p = math_ops.exp_f64(dot * sc - mx)
+          se += p
+          d = 0
+          while d < hd
+            ao[t * q_dim + h * hd + d] = (ao[t * q_dim + h * hd + d].to_f64 + p * v[kt * kv_dim + kvh * hd + d].to_f64).to_f32
+            d += 1
+          end
+          kt += 1
+        end
+        d = 0
+        while d < hd
+          ao[t * q_dim + h * hd + d] = (ao[t * q_dim + h * hd + d].to_f64 / se).to_f32
+          d += 1
+        end
+        h += 1
+      end
+      t += 1
+    end
+    # Wo + residual
+    t = 0
+    while t < m
+      r: Usize = 0
+      while r < dim
+        s: F64 = 0.0
+        c: Usize = 0
+        while c < q_dim
+          s += lw.wo.f32_data[r * q_dim + c].to_f64 * ao[t * q_dim + c].to_f64
+          c += 1
+        end
+        xm[t * dim + r] = (x[t * dim + r].to_f64 + s).to_f32
+        r += 1
+      end
+      t += 1
+    end
+    # FFN RMSNorm
+    t = 0
+    while t < m
+      ss: F64 = 0.0
+      c: Usize = 0
+      while c < dim
+        val = xm[t * dim + c].to_f64
+        ss += val * val
+        c += 1
+      end
+      ir = 1.0 / math_ops.sqrt_f64(ss / dim.to_f64 + eps)
+      c = 0
+      while c < dim
+        xb[t * dim + c] = (xm[t * dim + c].to_f64 * ir * lw.ffn_norm[c].to_f64).to_f32
+        c += 1
+      end
+      t += 1
+    end
+    # SwiGLU MLP + residual
+    t = 0
+    while t < m
+      r: Usize = 0
+      while r < hdim
+        sg: F64 = 0.0
+        su: F64 = 0.0
+        c: Usize = 0
+        while c < dim
+          xv = xb[t * dim + c].to_f64
+          sg += lw.w1.f32_data[r * dim + c].to_f64 * xv
+          su += lw.w3.f32_data[r * dim + c].to_f64 * xv
+          c += 1
+        end
+        sig = 1.0 / (1.0 + math_ops.exp_f64(0.0 - sg))
+        sw[t * hdim + r] = (sg * sig * su).to_f32
+        r += 1
+      end
+      r = 0
+      while r < dim
+        s: F64 = 0.0
+        c: Usize = 0
+        while c < hdim
+          s += lw.w2.f32_data[r * hdim + c].to_f64 * sw[t * hdim + c].to_f64
+          c += 1
+        end
+        x[t * dim + r] = (xm[t * dim + r].to_f64 + s).to_f32
+        r += 1
+      end
+      t += 1
+    end
+    li += 1
+  end
+
+  # Final RMSNorm + CE loss over valid targets
+  valid: Usize = 0
+  loss_sum: F64 = 0.0
+  t: Usize = 0
+  while t < m
+    tg = targets[t]
+    if tg >= 0
+      valid += 1
+      ss: F64 = 0.0
+      c: Usize = 0
+      while c < dim
+        val = x[t * dim + c].to_f64
+        ss += val * val
+        c += 1
+      end
+      ir = 1.0 / math_ops.sqrt_f64(ss / dim.to_f64 + eps)
+      c = 0
+      while c < dim
+        xb[c] = (x[t * dim + c].to_f64 * ir * w.out_norm[c].to_f64).to_f32
+        c += 1
+      end
+      mx = -1000000000.0
+      r: Usize = 0
+      while r < vocab
+        s: F64 = 0.0
+        c = 0
+        while c < dim
+          s += w.lm_head.f32_data[r * dim + c].to_f64 * xb[c].to_f64
+          c += 1
+        end
+        logits[r] = s.to_f32
+        if s > mx
+          mx = s
+        end
+        r += 1
+      end
+      se: F64 = 0.0
+      r = 0
+      while r < vocab
+        se += math_ops.exp_f64(logits[r].to_f64 - mx)
+        r += 1
+      end
+      loss_sum += mx + math_ops.ln_f64(se) - logits[tg.to_usize].to_f64
+    end
+    t += 1
+  end
+  if valid == 0
+    return 0.0
+  end
+  loss_sum / valid.to_f64
+end
+
+priv def check_proj_fd(
+  tr: lora_train.LoraTrainer,
+  pr: lora_train.LoraGpuProj,
+  x_emb: Ptr[F32],
+  tgts: Ptr[I32],
+  m: Usize,
+  label: String,
+  a_idx: Usize,
+  b_idx: Usize
+) -> Void
+  h: F32 = 0.005.to_f32
+  if tr.use_wmma and pr.base_w.mode == hltq.gemv_mode_q4k_rep
+    h = 0.02.to_f32
+  end
+  a_vals = pr.a.download_f32(pr.rank * pr.in_dim)
+  b_vals = pr.b.download_f32(pr.out_dim * pr.rank)
+  da_vals = pr.da.download_f32(pr.rank * pr.in_dim)
+  db_vals = pr.db.download_f32(pr.out_dim * pr.rank)
+
+  # Check lora_a[a_idx]
+  orig_a = a_vals[a_idx]
+  tmp_a = orig_a + h
+  _ = pr.a.upload_raw(bitcast[Ptr[U8]](&tmp_a), 4, (a_idx * 4).to_u64)
+  lp_r = tr.eval_example_loss(x_emb, tgts, m)
+  tmp_a = orig_a - h
+  _ = pr.a.upload_raw(bitcast[Ptr[U8]](&tmp_a), 4, (a_idx * 4).to_u64)
+  lm_r = tr.eval_example_loss(x_emb, tgts, m)
+  _ = pr.a.upload_raw(bitcast[Ptr[U8]](&orig_a), 4, (a_idx * 4).to_u64)
+  lp: F64 = 0.0
+  lm: F64 = 0.0
+  match lp_r
+  when .ok(v)
+    lp = v.to_f64
+  when .err(e)
+    assert(false, "#{label} A+ failed: #{e}")
+  end
+  match lm_r
+  when .ok(v)
+    lm = v.to_f64
+  when .err(e)
+    assert(false, "#{label} A- failed: #{e}")
+  end
+  fd_a = (lp - lm) / (2.0 * h.to_f64)
+  an_a = da_vals[a_idx].to_f64
+  diff_a = math_ops.abs_f64(an_a - fd_a)
+  den_a = math_ops.max_f64(1.0, math_ops.max_f64(math_ops.abs_f64(an_a), math_ops.abs_f64(fd_a)))
+  assert(math_ops.abs_f64(an_a) > 0.000001 or math_ops.abs_f64(fd_a) > 0.000001, "#{label} dA[#{a_idx}] unexpectedly zero")
+  assert(diff_a / den_a <= 0.02, "#{label} dA[#{a_idx}] an=#{an_a} fd=#{fd_a} rel=#{diff_a / den_a}")
+
+  # Check lora_b[b_idx]
+  orig_b = b_vals[b_idx]
+  tmp_b = orig_b + h
+  _ = pr.b.upload_raw(bitcast[Ptr[U8]](&tmp_b), 4, (b_idx * 4).to_u64)
+  lpb_r = tr.eval_example_loss(x_emb, tgts, m)
+  tmp_b = orig_b - h
+  _ = pr.b.upload_raw(bitcast[Ptr[U8]](&tmp_b), 4, (b_idx * 4).to_u64)
+  lmb_r = tr.eval_example_loss(x_emb, tgts, m)
+  _ = pr.b.upload_raw(bitcast[Ptr[U8]](&orig_b), 4, (b_idx * 4).to_u64)
+  lpb: F64 = 0.0
+  lmb: F64 = 0.0
+  match lpb_r
+  when .ok(v)
+    lpb = v.to_f64
+  when .err(e)
+    assert(false, "#{label} B+ failed: #{e}")
+  end
+  match lmb_r
+  when .ok(v)
+    lmb = v.to_f64
+  when .err(e)
+    assert(false, "#{label} B- failed: #{e}")
+  end
+  fd_b = (lpb - lmb) / (2.0 * h.to_f64)
+  an_b = db_vals[b_idx].to_f64
+  diff_b = math_ops.abs_f64(an_b - fd_b)
+  den_b = math_ops.max_f64(1.0, math_ops.max_f64(math_ops.abs_f64(an_b), math_ops.abs_f64(fd_b)))
+  assert(math_ops.abs_f64(an_b) > 0.000001 or math_ops.abs_f64(fd_b) > 0.000001, "#{label} dB[#{b_idx}] unexpectedly zero")
+  assert(diff_b / den_b <= 0.02, "#{label} dB[#{b_idx}] an=#{an_b} fd=#{fd_b} rel=#{diff_b / den_b}")
+end
+
+def test_rope_bwd_roundtrip_live() -> Void
+  tgpu_opt = hltgpu.open_tensor_gpu(-1, false)
+  if tgpu_opt == nil
+    return
+  end
+  tgpu = tgpu_opt
+  defer tgpu.destroy()
+  dev = tgpu.raw_device()
+
+  p_fwd = dev.get_or_create_pipeline("t_rope_fwd", hltpf.kernel_prefill_rope_kv_write_f32_builder(64))
+  p_bwd = dev.get_or_create_pipeline("t_rope_bwd", kernel_rope_bwd_f32_builder())
+  assert(p_fwd != nil and p_bwd != nil, "rope pipelines compiled")
+  if p_fwd == nil or p_bwd == nil
+    return
+  end
+
+  m: Usize = 4
+  nh: Usize = 4
+  nkv: Usize = 2
+  hd: Usize = 16
+  q_n = m * nh * hd
+  k_n = m * nkv * hd
+  gen = rng_seed(99)
+  q0 = make_f32_slice(q_n, &gen, 1.0.to_f32)
+  k0 = make_f32_slice(k_n, &gen, 1.0.to_f32)
+  v0 = make_f32_slice(k_n, &gen, 1.0.to_f32)
+  defer Heap.free_slice(q0)
+  defer Heap.free_slice(k0)
+  defer Heap.free_slice(v0)
+
+  neox_mode: U32 = 0
+  while neox_mode <= 1
+    bq = dev.create_buffer_f32(q0, true)
+    bk = dev.create_buffer_f32(k0, true)
+    bv = dev.create_buffer_f32(v0, true)
+    bkc = dev.create_storage_buffer((k_n * 4).to_u64, true)
+    bvc = dev.create_storage_buffer((k_n * 4).to_u64, true)
+    assert(bq != nil and bk != nil and bv != nil and bkc != nil and bvc != nil, "rope buffers")
+    if bq == nil or bk == nil or bv == nil or bkc == nil or bvc == nil
+      return
+    end
+    q_pairs = nh * (hd / 2)
+    k_pairs = nkv * (hd / 2)
+    gx = div_ceil_u32((q_pairs + k_pairs).to_u32, 64)
+    pk = PushPacker.new()
+    _ = pk.push_u32(nh.to_u32).push_u32(nkv.to_u32).push_u32(hd.to_u32).push_u32(0).push_f32(10000.0.to_f32).push_u32(neox_mode).push_u32(m.to_u32)
+    bf: Array[GpuBuffer] = [bq, bk, bv, bkc, bvc]
+    assert(dev.dispatch(p_fwd, bf.as_slice, pk.as_slice(), gx, m.to_u32, 1), "rope fwd dispatch")
+    bb: Array[GpuBuffer] = [bq, bkc]
+    assert(dev.dispatch(p_bwd, bb.as_slice, pk.as_slice(), gx, m.to_u32, 1), "rope bwd dispatch")
+    q_rt = bq.download_f32(q_n)
+    k_rt = bkc.download_f32(k_n)
+    i: Usize = 0
+    while i < q_n
+      assert(math_ops.abs_f64(q_rt[i].to_f64 - q0[i].to_f64) < 0.0002, "rope Q roundtrip neox=#{neox_mode} i=#{i}")
+      i += 1
+    end
+    i = 0
+    while i < k_n
+      assert(math_ops.abs_f64(k_rt[i].to_f64 - k0[i].to_f64) < 0.0002, "rope K roundtrip neox=#{neox_mode} i=#{i}")
+      i += 1
+    end
+    bq.destroy()
+    bk.destroy()
+    bv.destroy()
+    bkc.destroy()
+    bvc.destroy()
+    neox_mode += 1
+  end
+end
+
+def test_lora_2layer_parity_grad_overfit_and_io() -> Void
+  dim: Usize = 32
+  hdim: Usize = 64
+  nh: Usize = 4
+  nkv: Usize = 2
+  vocab: Usize = 48
+  m: Usize = 5
+  rank: Usize = 4
+  w = build_synthetic_model(dim, hdim, 2, nh, nkv, vocab, false, 1234)
+  defer w.free_mem()
+
+  tcfg = lora_train.LoraTrainConfig.new(
+    rank, 8.0.to_f32, 0.01.to_f32, 0.9.to_f32, 0.999.to_f32, 0.00000001.to_f32,
+    0.0.to_f32, 5.0.to_f32, 16, 4, 1, 77
+  )
+  tr_r = lora_train.open_lora_trainer(w, tcfg, -1)
+  tr_opt: lora_train.LoraTrainer? = nil
+  match tr_r
+  when .ok(v)
+    tr_opt = v
+  when .err(e)
+    assert(false, "open_lora_trainer failed: #{e}")
+  end
+  if tr_opt == nil
+    return
+  end
+  tr = tr_opt
+  defer tr.destroy()
+
+  gen = rng_seed(555)
+  x_emb = make_f32_slice(m * dim, &gen, 0.6.to_f32)
+  tgts = Heap.alloc_slice[I32](m)
+  defer Heap.free_slice(x_emb)
+  defer Heap.free_slice(tgts)
+  # Mix ignored (-100) and valid assistant targets.
+  tgts[0] = -100
+  tgts[1] = 7
+  tgts[2] = -100
+  tgts[3] = 19
+  tgts[4] = 31
+
+  # 1. Step-0 exact parity with pure-CPU reference (since B == 0)
+  ref_l = cpu_ref_loss(w, x_emb.ptr, tgts.ptr, m)
+  gpu_r = tr.eval_example_loss(x_emb.ptr, tgts.ptr, m)
+  gpu_l: F64 = 0.0
+  match gpu_r
+  when .ok(v)
+    gpu_l = v.to_f64
+  when .err(e)
+    assert(false, "eval_example_loss failed: #{e}")
+  end
+  assert(math_ops.abs_f64(gpu_l - ref_l) < 0.002, "step-0 parity gpu=#{gpu_l} cpu=#{ref_l}")
+
+  # 2. Perturb B away from zero so both dA and dB receive non-zero signal
+  for pr in tr.all_projs()
+    nb = pr.out_dim * pr.rank
+    b_init = make_f32_slice(nb, &gen, 0.08.to_f32)
+    assert(pr.b.upload_raw(bitcast[Ptr[U8]](b_init.ptr), (nb * 4).to_u64, 0), "upload B")
+    Heap.free_slice(b_init)
+  end
+
+  assert(tr.zero_grads(), "zero_grads")
+  fb_r = tr.forward_backward_example(x_emb.ptr, tgts.ptr, m, 1.0.to_f32)
+  match fb_r
+  when .ok(lv)
+    assert(math_ops.is_finite_f32(lv), "fb loss finite")
+  when .err(e)
+    assert(false, "forward_backward_example failed: #{e}")
+  end
+
+  # Finite-difference checks across all 7 projections in both layer 0 and layer 1
+  li: Usize = 0
+  while li < tr.layers.len
+    lw = tr.layers[li]
+    check_proj_fd(tr, lw.wq, x_emb.ptr, tgts.ptr, m, "L#{li}.q_proj", 3, 5)
+    check_proj_fd(tr, lw.wk, x_emb.ptr, tgts.ptr, m, "L#{li}.k_proj", 2, 7)
+    check_proj_fd(tr, lw.wv, x_emb.ptr, tgts.ptr, m, "L#{li}.v_proj", 1, 9)
+    check_proj_fd(tr, lw.wo, x_emb.ptr, tgts.ptr, m, "L#{li}.o_proj", 4, 6)
+    check_proj_fd(tr, lw.w1, x_emb.ptr, tgts.ptr, m, "L#{li}.gate_proj", 5, 11)
+    check_proj_fd(tr, lw.w3, x_emb.ptr, tgts.ptr, m, "L#{li}.up_proj", 7, 13)
+    check_proj_fd(tr, lw.w2, x_emb.ptr, tgts.ptr, m, "L#{li}.down_proj", 9, 3)
+    li += 1
+  end
+
+  # 3. 1-batch AdamW overfit loss drop
+  first_loss: F64 = 0.0
+  last_loss: F64 = 0.0
+  step: Usize = 0
+  while step < 50
+    assert(tr.zero_grads(), "overfit zero_grads")
+    fr = tr.forward_backward_example(x_emb.ptr, tgts.ptr, m, 1.0.to_f32)
+    cur_l: F64 = 0.0
+    match fr
+    when .ok(lv)
+      cur_l = lv.to_f64
+    when .err(e)
+      assert(false, "overfit step #{step} failed: #{e}")
+    end
+    if step == 0
+      first_loss = cur_l
+    end
+    last_loss = cur_l
+    gn = tr.optimizer_step(0.03.to_f32)
+    assert(math_ops.is_finite_f32(gn), "overfit gnorm finite")
+    step += 1
+  end
+  assert(last_loss < first_loss * 0.2, "overfit loss drop: first=#{first_loss} last=#{last_loss}")
+
+  # 4. Safetensors export/load round-trip
+  out_p = "/tmp/hlnnt_lora_test_adapter.safetensors"
+  defer fs.remove(out_p)
+  sv = tr.export_adapter(out_p, "Kiln-Test", "synthetic-qwen2")
+  match sv
+  when .ok(nb)
+    assert(nb > 0, "adapter saved non-empty")
+  when .err(e)
+    assert(false, "export_adapter failed: #{e}")
+  end
+  ld = hltlora.load_lora_adapter(out_p)
+  match ld
+  when .ok(ad)
+    assert_eq_i64(ad.rank.to_i64, rank.to_i64, "loaded rank")
+    assert_eq_str(ad.display_name, "Kiln-Test", "loaded display_name")
+    assert_eq_i64(ad.layers.len.to_i64, 14, "loaded 2x7 projections")
+    lw0 = ad.find_layer(0, "q_proj")
+    assert(lw0 != nil, "found L0.q_proj")
+    if lw0 != nil
+      gpu_a = tr.layers[0].wq.a.download_f32(rank * dim)
+      assert(math_ops.abs_f64(lw0.a[0].to_f64 - gpu_a[0].to_f64) < 0.00001, "loaded L0.q_proj.lora_a[0] matches")
+    end
+  when .err(e)
+    assert(false, "load_lora_adapter failed: #{e}")
+  end
+end
+
+def test_lora_q4k_rep_256_grad_check() -> Void
+  dim: Usize = 256
+  hdim: Usize = 256
+  nh: Usize = 4
+  nkv: Usize = 4
+  vocab: Usize = 256
+  m: Usize = 4
+  rank: Usize = 4
+  w = build_synthetic_model(dim, hdim, 1, nh, nkv, vocab, true, 777)
+  defer w.free_mem()
+
+  tcfg = lora_train.LoraTrainConfig.new(
+    rank, 8.0.to_f32, 0.01.to_f32, 0.9.to_f32, 0.999.to_f32, 0.00000001.to_f32,
+    0.0.to_f32, 5.0.to_f32, 16, 4, 1, 91
+  )
+  tr_r = lora_train.open_lora_trainer(w, tcfg, -1)
+  tr_opt: lora_train.LoraTrainer? = nil
+  match tr_r
+  when .ok(v)
+    tr_opt = v
+  when .err(e)
+    assert(false, "open_lora_trainer Q4_K_REP failed: #{e}")
+  end
+  if tr_opt == nil
+    return
+  end
+  tr = tr_opt
+  defer tr.destroy()
+
+  gen = rng_seed(888)
+  x_emb = make_f32_slice(m * dim, &gen, 0.5.to_f32)
+  tgts = Heap.alloc_slice[I32](m)
+  defer Heap.free_slice(x_emb)
+  defer Heap.free_slice(tgts)
+  tgts[0] = -100
+  tgts[1] = 12
+  tgts[2] = 64
+  tgts[3] = 200
+
+  for pr in tr.all_projs()
+    nb = pr.out_dim * pr.rank
+    b_init = make_f32_slice(nb, &gen, 0.05.to_f32)
+    assert(pr.b.upload_raw(bitcast[Ptr[U8]](b_init.ptr), (nb * 4).to_u64, 0), "upload Q4 B")
+    Heap.free_slice(b_init)
+  end
+
+  assert(tr.zero_grads(), "q4 zero_grads")
+  fb_r = tr.forward_backward_example(x_emb.ptr, tgts.ptr, m, 1.0.to_f32)
+  match fb_r
+  when .ok(lv)
+    assert(math_ops.is_finite_f32(lv), "q4 fb loss finite")
+  when .err(e)
+    assert(false, "q4 forward_backward_example failed: #{e}")
+  end
+
+  check_proj_fd(tr, tr.layers[0].wq, x_emb.ptr, tgts.ptr, m, "Q4.L0.q_proj", 17, 29)
+  check_proj_fd(tr, tr.layers[0].w2, x_emb.ptr, tgts.ptr, m, "Q4.L0.down_proj", 23, 31)
+end

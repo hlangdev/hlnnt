@@ -1,0 +1,1676 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# Pure-H Vulkan LoRA trainer for Qwen2 / LLaMA Transformer checkpoints.
+# Runs frozen base weights (Q4_K_REP / Q8_K_REP / F32) with FP32 rank-r LoRA
+# adapters, per-layer gradient checkpointing, zero-atomic causal GQA backward,
+# chunked cross-entropy over assistant tokens only, fused AdamW, and atomic
+# .safetensors adapter export directly loadable by hlinfer --lora / hcode.
+
+import "std/fs" as fs
+import "std/result" as result
+import "std/time" as time
+import "hlgpu/device"
+import "hlgpu/kernels"
+import "hlgpu/kernels_prefill"
+import "hlgpu/kernels_train"
+import "hlgpu/kernels_wmma"
+import "hltensor/gpu" as hltgpu
+import "hltensor/gpu_graph" as hltgg
+import "hltensor/gpu_prefill" as hltpf
+import "hltensor/lora" as hltlora
+import "hltensor/model" as hltm
+import "hltensor/quant" as hltq
+import "hltensor/weights" as hltw
+import math_ops
+import rng
+import sft_data
+
+class LoraTrainConfig
+  rank: Usize
+  alpha: F32
+  lr: F32
+  beta1: F32
+  beta2: F32
+  eps: F32
+  weight_decay: F32
+  grad_clip: F32
+  max_seq: Usize
+  ce_chunk: Usize
+  grad_accum: Usize
+  seed: U64
+
+  def initialize(
+      @rank: Usize = 16,
+      @alpha: F32 = 32.0.to_f32,
+      @lr: F32 = 0.0002.to_f32,
+      @beta1: F32 = 0.9.to_f32,
+      @beta2: F32 = 0.999.to_f32,
+      @eps: F32 = 0.00000001.to_f32,
+      @weight_decay: F32 = 0.01.to_f32,
+      @grad_clip: F32 = 1.0.to_f32,
+      @max_seq: Usize = 1024,
+      @ce_chunk: Usize = 64,
+      @grad_accum: Usize = 8,
+      @seed: U64 = 42
+    )
+  end
+end
+
+class LoraGpuProj
+  layer_idx: Usize
+  target: String
+  base_w: hltgpu.GpuWeightBuffer
+  bias: GpuBuffer?
+  in_dim: Usize
+  out_dim: Usize
+  rank: Usize
+  alpha: F32
+  scale: F32
+  a: GpuBuffer
+  b: GpuBuffer
+  da: GpuBuffer
+  db: GpuBuffer
+  ma: GpuBuffer
+  mb: GpuBuffer
+  va: GpuBuffer
+  vb: GpuBuffer
+
+  def initialize(
+      @layer_idx: Usize,
+      @target: String,
+      @base_w: hltgpu.GpuWeightBuffer,
+      @bias: GpuBuffer?,
+      @in_dim: Usize,
+      @out_dim: Usize,
+      @rank: Usize,
+      @alpha: F32,
+      @a: GpuBuffer,
+      @b: GpuBuffer,
+      @da: GpuBuffer,
+      @db: GpuBuffer,
+      @ma: GpuBuffer,
+      @mb: GpuBuffer,
+      @va: GpuBuffer,
+      @vb: GpuBuffer
+    )
+    @scale = @alpha / @rank.to_f32
+  end
+
+  def destroy(tgpu: hltgpu.TensorGpu) -> Void
+    tgpu.release_weight_buffer(@base_w)
+    bo = @bias
+    if bo != nil
+      bo.destroy()
+      @bias = nil
+    end
+    @a.destroy()
+    @b.destroy()
+    @da.destroy()
+    @db.destroy()
+    @ma.destroy()
+    @mb.destroy()
+    @va.destroy()
+    @vb.destroy()
+  end
+end
+
+class LoraGpuLayer
+  attn_norm: GpuBuffer
+  ffn_norm: GpuBuffer
+  wq: LoraGpuProj
+  wk: LoraGpuProj
+  wv: LoraGpuProj
+  wo: LoraGpuProj
+  w1: LoraGpuProj
+  w3: LoraGpuProj
+  w2: LoraGpuProj
+
+  def initialize(
+      @attn_norm: GpuBuffer,
+      @ffn_norm: GpuBuffer,
+      @wq: LoraGpuProj,
+      @wk: LoraGpuProj,
+      @wv: LoraGpuProj,
+      @wo: LoraGpuProj,
+      @w1: LoraGpuProj,
+      @w3: LoraGpuProj,
+      @w2: LoraGpuProj
+    )
+  end
+
+  def all_projs() -> Array[LoraGpuProj]
+    [@wq, @wk, @wv, @wo, @w1, @w3, @w2]
+  end
+
+  def destroy(tgpu: hltgpu.TensorGpu) -> Void
+    @attn_norm.destroy()
+    @ffn_norm.destroy()
+    @wq.destroy(tgpu)
+    @wk.destroy(tgpu)
+    @wv.destroy(tgpu)
+    @wo.destroy(tgpu)
+    @w1.destroy(tgpu)
+    @w3.destroy(tgpu)
+    @w2.destroy(tgpu)
+  end
+end
+
+priv def zero_gpu_buf(dev: GpuDevice, p_zero: ComputePipeline, buf: GpuBuffer, n_f32: Usize) -> Bool
+  pk = PushPacker.new()
+  _ = pk.push_u32(n_f32.to_u32)
+  bs: Array[GpuBuffer] = [buf]
+  dev.dispatch(p_zero, bs.as_slice, pk.as_slice(), div_ceil_u32(n_f32.to_u32, 256), 1, 1)
+end
+
+priv def init_lora_proj(
+  tgpu: hltgpu.TensorGpu,
+  p_zero: ComputePipeline,
+  layer_idx: Usize,
+  target: String,
+  mat: hltm.LinearStorage,
+  bias_sl: Slice[F32],
+  fallback_mode: I32,
+  rank: Usize,
+  alpha: F32,
+  gen: Ptr[Rng]
+) -> LoraGpuProj?
+  dev = tgpu.raw_device()
+  eff = fallback_mode
+  if mat.eff_mode >= 0
+    eff = mat.eff_mode
+  end
+  wb_opt: hltgpu.GpuWeightBuffer? = nil
+  if eff == hltq.gemv_mode_f32 and mat.f32_data.len > 0
+    wb_opt = tgpu.upload_weights_f32(mat.f32_data.ptr, mat.rows, mat.cols)
+  elsif eff == hltq.gemv_mode_q4k_rep and mat.q_data.len > 0 and (mat.cols & 255) == 0
+    wb_opt = tgpu.upload_weights_q4_k_rep(mat.q_data.ptr, mat.rows, mat.cols)
+  elsif eff == hltq.gemv_mode_q8k_rep and mat.q_data.len > 0 and (mat.cols & 255) == 0
+    wb_opt = tgpu.upload_weights_q8_k_rep(mat.q_data.ptr, mat.rows, mat.cols)
+  end
+  if wb_opt == nil
+    return nil
+  end
+  wb = wb_opt
+
+  b_buf: GpuBuffer? = nil
+  if bias_sl.len > 0
+    b_buf = hltgg.upload_f32_device_buf(dev, bias_sl)
+  end
+
+  n_a = rank * mat.cols
+  n_b = mat.rows * rank
+  a_init = Array[F32].new()
+  bound = 1.0 / math_ops.sqrt_f64(mat.cols.to_f64)
+  ai: Usize = 0
+  while ai < n_a
+    u = ((gen.next_u64() & 0xFFFFFF.to_u64).to_f64 / 8388608.0) - 1.0
+    a_init.push((u * bound).to_f32)
+    ai += 1
+  end
+
+  ba = dev.create_buffer_f32(a_init.as_slice, false)
+  bb = dev.create_storage_buffer((n_b * 4).to_u64, false)
+  bda = dev.create_storage_buffer((n_a * 4).to_u64, false)
+  bdb = dev.create_storage_buffer((n_b * 4).to_u64, false)
+  bma = dev.create_storage_buffer((n_a * 4).to_u64, false)
+  bmb = dev.create_storage_buffer((n_b * 4).to_u64, false)
+  bva = dev.create_storage_buffer((n_a * 4).to_u64, false)
+  bvb = dev.create_storage_buffer((n_b * 4).to_u64, false)
+  if ba == nil or bb == nil or bda == nil or bdb == nil or bma == nil or bmb == nil or bva == nil or bvb == nil
+    return nil
+  end
+  _ = zero_gpu_buf(dev, p_zero, bb, n_b)
+  _ = zero_gpu_buf(dev, p_zero, bda, n_a)
+  _ = zero_gpu_buf(dev, p_zero, bdb, n_b)
+  _ = zero_gpu_buf(dev, p_zero, bma, n_a)
+  _ = zero_gpu_buf(dev, p_zero, bmb, n_b)
+  _ = zero_gpu_buf(dev, p_zero, bva, n_a)
+  _ = zero_gpu_buf(dev, p_zero, bvb, n_b)
+
+  LoraGpuProj.new(layer_idx, target, wb, b_buf, mat.cols, mat.rows, rank, alpha, ba, bb, bda, bdb, bma, bmb, bva, bvb)
+end
+
+class LayerActs
+  xb_attn: GpuBuffer
+  x_mid: GpuBuffer
+  xb_ffn: GpuBuffer
+  q_buf: GpuBuffer
+  k_roped: GpuBuffer
+  v_buf: GpuBuffer
+  attn_out: GpuBuffer
+  attn_lse: GpuBuffer
+  g_buf: GpuBuffer
+  u_buf: GpuBuffer
+  hq: GpuBuffer
+  hk: GpuBuffer
+  hv: GpuBuffer
+  ho: GpuBuffer
+  h1: GpuBuffer
+  h3: GpuBuffer
+  h2: GpuBuffer
+
+  def initialize(
+      @xb_attn: GpuBuffer,
+      @x_mid: GpuBuffer,
+      @xb_ffn: GpuBuffer,
+      @q_buf: GpuBuffer,
+      @k_roped: GpuBuffer,
+      @v_buf: GpuBuffer,
+      @attn_out: GpuBuffer,
+      @attn_lse: GpuBuffer,
+      @g_buf: GpuBuffer,
+      @u_buf: GpuBuffer,
+      @hq: GpuBuffer,
+      @hk: GpuBuffer,
+      @hv: GpuBuffer,
+      @ho: GpuBuffer,
+      @h1: GpuBuffer,
+      @h3: GpuBuffer,
+      @h2: GpuBuffer
+    )
+  end
+
+  def destroy() -> Void
+    @xb_attn.destroy()
+    @x_mid.destroy()
+    @xb_ffn.destroy()
+    @q_buf.destroy()
+    @k_roped.destroy()
+    @v_buf.destroy()
+    @attn_out.destroy()
+    @attn_lse.destroy()
+    @g_buf.destroy()
+    @u_buf.destroy()
+    @hq.destroy()
+    @hk.destroy()
+    @hv.destroy()
+    @ho.destroy()
+    @h1.destroy()
+    @h3.destroy()
+    @h2.destroy()
+  end
+end
+
+class LoraTrainer
+  tgpu: hltgpu.TensorGpu
+  model_cfg: hltm.TransformerConfig
+  tcfg: LoraTrainConfig
+  layers: Array[LoraGpuLayer]
+  acts: Array[LayerActs]
+  use_act_cache: Bool
+  out_norm: GpuBuffer
+  lm_head: hltgpu.GpuWeightBuffer
+  saved_x: Array[GpuBuffer]
+  # Shared single-layer scratch buffers (sized for max_seq)
+  x_final: GpuBuffer
+  x_mid: GpuBuffer
+  xb_attn: GpuBuffer
+  xb_ffn: GpuBuffer
+  q_buf: GpuBuffer
+  k_buf: GpuBuffer
+  v_buf: GpuBuffer
+  attn_out: GpuBuffer
+  attn_lse: GpuBuffer
+  attn_d: GpuBuffer
+  g_buf: GpuBuffer
+  u_buf: GpuBuffer
+  sw_buf: GpuBuffer
+  hq: GpuBuffer
+  hk: GpuBuffer
+  hv: GpuBuffer
+  ho: GpuBuffer
+  h1: GpuBuffer
+  h3: GpuBuffer
+  h2: GpuBuffer
+  dx_cur: GpuBuffer
+  dx_mid: GpuBuffer
+  d_tmp: GpuBuffer
+  d_tmp2: GpuBuffer
+  dq: GpuBuffer
+  dk: GpuBuffer
+  dv: GpuBuffer
+  dg: GpuBuffer
+  du: GpuBuffer
+  d_h: GpuBuffer
+  ce_logits: GpuBuffer
+  ce_dlogits: GpuBuffer
+  ce_tgts: GpuBuffer
+  ce_losses: GpuBuffer
+  ce_dx_chunk: GpuBuffer
+  norm_partials: GpuBuffer
+  norm_all: GpuBuffer
+  norm_all_cap: Usize
+  # Pipelines
+  p_zero: ComputePipeline
+  p_rms_fwd: ComputePipeline
+  p_rms_bwd: ComputePipeline
+  p_bias: ComputePipeline
+  p_rope_fwd: ComputePipeline
+  p_rope_bwd: ComputePipeline
+  p_attn_fwd: ComputePipeline
+  p_attn_dq: ComputePipeline
+  p_attn_dkv: ComputePipeline
+  p_sw_fwd: ComputePipeline
+  p_sw_bwd: ComputePipeline
+  p_add: ComputePipeline
+  p_mm_nn: ComputePipeline
+  p_mm_nt: ComputePipeline
+  p_mm_tn: ComputePipeline
+  p_ce: ComputePipeline
+  p_adamw: ComputePipeline
+  p_gnorm: ComputePipeline
+  p_gemm_f32: ComputePipeline?
+  p_gemm_q4: ComputePipeline?
+  p_gemm_q8: ComputePipeline?
+  p_gemm_t_q4: ComputePipeline?
+  p_gemm_t_q8: ComputePipeline?
+  p_wmma_q4: ComputePipeline?
+  p_wmma_t_q4: ComputePipeline?
+  use_wmma: Bool
+  step_count: U64
+  ms_fwd: U64
+  ms_ce: U64
+  ms_bwd: U64
+  ms_opt: U64
+  valid: Bool
+
+  def initialize(
+      @tgpu: hltgpu.TensorGpu,
+      @model_cfg: hltm.TransformerConfig,
+      @tcfg: LoraTrainConfig,
+      @layers: Array[LoraGpuLayer],
+      @acts: Array[LayerActs],
+      @use_act_cache: Bool,
+      @out_norm: GpuBuffer,
+      @lm_head: hltgpu.GpuWeightBuffer,
+      @saved_x: Array[GpuBuffer],
+      @x_final: GpuBuffer,
+      @x_mid: GpuBuffer,
+      @xb_attn: GpuBuffer,
+      @xb_ffn: GpuBuffer,
+      @q_buf: GpuBuffer,
+      @k_buf: GpuBuffer,
+      @v_buf: GpuBuffer,
+      @attn_out: GpuBuffer,
+      @attn_lse: GpuBuffer,
+      @attn_d: GpuBuffer,
+      @g_buf: GpuBuffer,
+      @u_buf: GpuBuffer,
+      @sw_buf: GpuBuffer,
+      @hq: GpuBuffer,
+      @hk: GpuBuffer,
+      @hv: GpuBuffer,
+      @ho: GpuBuffer,
+      @h1: GpuBuffer,
+      @h3: GpuBuffer,
+      @h2: GpuBuffer,
+      @dx_cur: GpuBuffer,
+      @dx_mid: GpuBuffer,
+      @d_tmp: GpuBuffer,
+      @d_tmp2: GpuBuffer,
+      @dq: GpuBuffer,
+      @dk: GpuBuffer,
+      @dv: GpuBuffer,
+      @dg: GpuBuffer,
+      @du: GpuBuffer,
+      @d_h: GpuBuffer,
+      @ce_logits: GpuBuffer,
+      @ce_dlogits: GpuBuffer,
+      @ce_tgts: GpuBuffer,
+      @ce_losses: GpuBuffer,
+      @ce_dx_chunk: GpuBuffer,
+      @norm_partials: GpuBuffer,
+      @norm_all: GpuBuffer,
+      @norm_all_cap: Usize,
+      @p_zero: ComputePipeline,
+      @p_rms_fwd: ComputePipeline,
+      @p_rms_bwd: ComputePipeline,
+      @p_bias: ComputePipeline,
+      @p_rope_fwd: ComputePipeline,
+      @p_rope_bwd: ComputePipeline,
+      @p_attn_fwd: ComputePipeline,
+      @p_attn_dq: ComputePipeline,
+      @p_attn_dkv: ComputePipeline,
+      @p_sw_fwd: ComputePipeline,
+      @p_sw_bwd: ComputePipeline,
+      @p_add: ComputePipeline,
+      @p_mm_nn: ComputePipeline,
+      @p_mm_nt: ComputePipeline,
+      @p_mm_tn: ComputePipeline,
+      @p_ce: ComputePipeline,
+      @p_adamw: ComputePipeline,
+      @p_gnorm: ComputePipeline,
+      @p_gemm_f32: ComputePipeline?,
+      @p_gemm_q4: ComputePipeline?,
+      @p_gemm_q8: ComputePipeline?,
+      @p_gemm_t_q4: ComputePipeline?,
+      @p_gemm_t_q8: ComputePipeline?,
+      @p_wmma_q4: ComputePipeline?,
+      @p_wmma_t_q4: ComputePipeline?,
+      @use_wmma: Bool
+    )
+    @step_count = 0
+    @ms_fwd = 0
+    @ms_ce = 0
+    @ms_bwd = 0
+    @ms_opt = 0
+    @valid = true
+  end
+
+  def is_valid() -> Bool
+    @valid and @tgpu.is_valid()
+  end
+
+  def all_projs() -> Array[LoraGpuProj]
+    out = Array[LoraGpuProj].new()
+    for l in @layers
+      for pr in l.all_projs()
+        out.push(pr)
+      end
+    end
+    out
+  end
+
+  def zero_grads() -> Bool
+    dev = @tgpu.raw_device()
+    projs = self.all_projs()
+    pi: Usize = 0
+    while pi < projs.len
+      enc_opt = dev.begin_compute()
+      if enc_opt == nil
+        return false
+      end
+      enc = enc_opt
+      batch_n: Usize = 0
+      while pi < projs.len and batch_n < 30
+        pr = projs[pi]
+        na = pr.rank * pr.in_dim
+        nb = pr.out_dim * pr.rank
+        pka = PushPacker.new()
+        _ = pka.push_u32(na.to_u32)
+        bsa: Array[GpuBuffer] = [pr.da]
+        if !enc.dispatch(@p_zero, bsa.as_slice, pka.as_slice(), div_ceil_u32(na.to_u32, 256), 1, 1)
+          enc.release_sets()
+          return false
+        end
+        pkb = PushPacker.new()
+        _ = pkb.push_u32(nb.to_u32)
+        bsb: Array[GpuBuffer] = [pr.db]
+        if !enc.dispatch(@p_zero, bsb.as_slice, pkb.as_slice(), div_ceil_u32(nb.to_u32, 256), 1, 1)
+          enc.release_sets()
+          return false
+        end
+        pi += 1
+        batch_n += 1
+      end
+      if !enc.submit()
+        return false
+      end
+    end
+    @ms_fwd = 0
+    @ms_ce = 0
+    @ms_bwd = 0
+    @ms_opt = 0
+    true
+  end
+
+  def enc_gemm_base(enc: ComputeEncoder, w: hltgpu.GpuWeightBuffer, x_b: GpuBuffer, y_b: GpuBuffer, m: Usize) -> Bool
+    pk = PushPacker.new()
+    _ = pk.push_u32(m.to_u32).push_u32(w.rows.to_u32).push_u32(w.cols.to_u32)
+    bs: Array[GpuBuffer] = [w.buf, x_b, y_b]
+    if w.mode == hltq.gemv_mode_q4k_rep and @use_wmma
+      pw = @p_wmma_q4
+      if pw != nil
+        return enc.dispatch(pw, bs.as_slice, pk.as_slice(), div_ceil_u32(w.rows.to_u32, 32), div_ceil_u32(m.to_u32, 32), 1)
+      end
+    end
+    p_opt: ComputePipeline? = nil
+    if w.mode == hltq.gemv_mode_q4k_rep
+      p_opt = @p_gemm_q4
+    elsif w.mode == hltq.gemv_mode_q8k_rep
+      p_opt = @p_gemm_q8
+    elsif w.mode == hltq.gemv_mode_f32
+      p_opt = @p_gemm_f32
+    end
+    if p_opt == nil
+      return false
+    end
+    enc.dispatch(p_opt, bs.as_slice, pk.as_slice(), div_ceil_u32(w.rows.to_u32, 2), div_ceil_u32(m.to_u32, 8), 1)
+  end
+
+  def enc_gemm_t_base(enc: ComputeEncoder, w: hltgpu.GpuWeightBuffer, dy_b: GpuBuffer, dx_b: GpuBuffer, m: Usize) -> Bool
+    if w.mode == hltq.gemv_mode_f32
+      pk = PushPacker.new()
+      _ = pk.push_u32(m.to_u32).push_u32(w.cols.to_u32).push_u32(w.rows.to_u32).push_f32(1.0.to_f32).push_f32(0.0.to_f32)
+      bs: Array[GpuBuffer] = [dy_b, w.buf, dx_b]
+      return enc.dispatch(@p_mm_nn, bs.as_slice, pk.as_slice(), div_ceil_u32(w.cols.to_u32, 16), div_ceil_u32(m.to_u32, 16), 1)
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(m.to_u32).push_u32(w.rows.to_u32).push_u32(w.cols.to_u32)
+    bs: Array[GpuBuffer] = [w.buf, dy_b, dx_b]
+    if w.mode == hltq.gemv_mode_q4k_rep and @use_wmma
+      pwb = @p_wmma_t_q4
+      if pwb != nil
+        return enc.dispatch(pwb, bs.as_slice, pk.as_slice(), (w.cols / 32).to_u32, div_ceil_u32(m.to_u32, 32), 1)
+      end
+    end
+    p_opt: ComputePipeline? = nil
+    if w.mode == hltq.gemv_mode_q4k_rep
+      p_opt = @p_gemm_t_q4
+    elsif w.mode == hltq.gemv_mode_q8k_rep
+      p_opt = @p_gemm_t_q8
+    end
+    if p_opt == nil
+      return false
+    end
+    enc.dispatch(p_opt, bs.as_slice, pk.as_slice(), (w.cols / 256).to_u32, div_ceil_u32(m.to_u32, 4), 1)
+  end
+
+  def enc_mm(enc: ComputeEncoder, mode: I32, a_b: GpuBuffer, b_b: GpuBuffer, c_b: GpuBuffer, m: Usize, n: Usize, k: Usize, alpha: F32, beta: F32) -> Bool
+    pk = PushPacker.new()
+    _ = pk.push_u32(m.to_u32).push_u32(n.to_u32).push_u32(k.to_u32).push_f32(alpha).push_f32(beta)
+    bs: Array[GpuBuffer] = [a_b, b_b, c_b]
+    pipe = @p_mm_nn
+    if mode == 1
+      pipe = @p_mm_nt
+    elsif mode == 2
+      pipe = @p_mm_tn
+    end
+    enc.dispatch(pipe, bs.as_slice, pk.as_slice(), div_ceil_u32(n.to_u32, 16), div_ceil_u32(m.to_u32, 16), 1)
+  end
+
+  def enc_proj_fwd(enc: ComputeEncoder, pr: LoraGpuProj, x_b: GpuBuffer, h_b: GpuBuffer, y_b: GpuBuffer, m: Usize) -> Bool
+    if !self.enc_gemm_base(enc, pr.base_w, x_b, y_b, m) or \
+       !self.enc_mm(enc, 1, x_b, pr.a, h_b, m, pr.rank, pr.in_dim, 1.0.to_f32, 0.0.to_f32) or \
+       !enc.barrier()
+      return false
+    end
+    bo = pr.bias
+    if bo != nil
+      pkb = PushPacker.new()
+      _ = pkb.push_u32(pr.out_dim.to_u32).push_u32(m.to_u32)
+      bbs: Array[GpuBuffer] = [y_b, bo]
+      if !enc.dispatch(@p_bias, bbs.as_slice, pkb.as_slice(), div_ceil_u32(pr.out_dim.to_u32, 256), m.to_u32, 1) or !enc.barrier()
+        return false
+      end
+    end
+    self.enc_mm(enc, 1, h_b, pr.b, y_b, m, pr.out_dim, pr.rank, pr.scale, 1.0.to_f32)
+  end
+
+  def enc_proj_bwd(enc: ComputeEncoder, pr: LoraGpuProj, x_b: GpuBuffer, h_b: GpuBuffer, dy_b: GpuBuffer, dx_out: GpuBuffer, accum_dx: Bool, m: Usize) -> Bool
+    dst = dx_out
+    if accum_dx
+      dst = @d_tmp2
+    end
+    if !self.enc_mm(enc, 2, dy_b, h_b, pr.db, pr.out_dim, pr.rank, m, pr.scale, 1.0.to_f32) or \
+       !self.enc_mm(enc, 0, dy_b, pr.b, @d_h, m, pr.rank, pr.out_dim, pr.scale, 0.0.to_f32) or \
+       !self.enc_gemm_t_base(enc, pr.base_w, dy_b, dst, m) or \
+       !enc.barrier()
+      return false
+    end
+    if !self.enc_mm(enc, 2, @d_h, x_b, pr.da, pr.rank, pr.in_dim, m, 1.0.to_f32, 1.0.to_f32) or \
+       !self.enc_mm(enc, 0, @d_h, pr.a, dst, m, pr.in_dim, pr.rank, 1.0.to_f32, 1.0.to_f32)
+      return false
+    end
+    if accum_dx
+      if !enc.barrier()
+        return false
+      end
+      pka = PushPacker.new()
+      _ = pka.push_u32((m * pr.in_dim).to_u32)
+      bas: Array[GpuBuffer] = [dx_out, dst]
+      return enc.dispatch(@p_add, bas.as_slice, pka.as_slice(), div_ceil_u32((m * pr.in_dim).to_u32, 256), 1, 1)
+    end
+    true
+  end
+
+  def run_layer_fwd(li: Usize, x_in: GpuBuffer, x_out: GpuBuffer, m: Usize, save_cache: Bool) -> Bool
+    dev = @tgpu.raw_device()
+    lw = @layers[li]
+    dim = @model_cfg.dim
+    hd = @model_cfg.head_dim()
+    hdim = @model_cfg.hidden_dim
+    eps = @model_cfg.rms_norm_eps.to_f32
+    theta = @model_cfg.rope_theta.to_f32
+    neox_u: U32 = 0
+    if @model_cfg.rope_neox
+      neox_u = 1
+    end
+    sc = (1.0 / math_ops.sqrt_f64(hd.to_f64)).to_f32
+    q_pairs = @model_cfg.n_heads * (hd >> 1)
+    k_pairs = @model_cfg.n_kv_heads * (hd >> 1)
+    rope_gx = div_ceil_u32((q_pairs + k_pairs).to_u32, 64)
+    n_md = (m * dim).to_u64 * 4
+    n_mh = (m * hdim).to_u32
+
+    b_xb_attn = @xb_attn
+    b_x_mid = @x_mid
+    b_xb_ffn = @xb_ffn
+    b_q = @q_buf
+    b_k_roped = @dk
+    b_v_out = @dv
+    b_ao = @attn_out
+    b_lse = @attn_lse
+    b_g = @g_buf
+    b_u = @u_buf
+    b_hq = @hq
+    b_hk = @hk
+    b_hv = @hv
+    b_ho = @ho
+    b_h1 = @h1
+    b_h3 = @h3
+    b_h2 = @h2
+    if save_cache and li < @acts.len
+      ac = @acts[li]
+      b_xb_attn = ac.xb_attn
+      b_x_mid = ac.x_mid
+      b_xb_ffn = ac.xb_ffn
+      b_q = ac.q_buf
+      b_k_roped = ac.k_roped
+      b_v_out = ac.v_buf
+      b_ao = ac.attn_out
+      b_lse = ac.attn_lse
+      b_g = ac.g_buf
+      b_u = ac.u_buf
+      b_hq = ac.hq
+      b_hk = ac.hk
+      b_hv = ac.hv
+      b_ho = ac.ho
+      b_h1 = ac.h1
+      b_h3 = ac.h3
+      b_h2 = ac.h2
+    end
+
+    enc_opt = dev.begin_compute()
+    if enc_opt == nil
+      return false
+    end
+    enc = enc_opt
+
+    pkr = PushPacker.new()
+    _ = pkr.push_u32(dim.to_u32).push_f32(eps).push_u32(0)
+    b1: Array[GpuBuffer] = [x_in, lw.attn_norm, b_xb_attn]
+    if !enc.dispatch(@p_rms_fwd, b1.as_slice, pkr.as_slice(), m.to_u32, 1, 1) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+
+    if !self.enc_gemm_base(enc, lw.wq.base_w, b_xb_attn, b_q, m) or \
+       !self.enc_gemm_base(enc, lw.wk.base_w, b_xb_attn, @k_buf, m) or \
+       !self.enc_gemm_base(enc, lw.wv.base_w, b_xb_attn, @v_buf, m) or \
+       !self.enc_mm(enc, 1, b_xb_attn, lw.wq.a, b_hq, m, lw.wq.rank, lw.wq.in_dim, 1.0.to_f32, 0.0.to_f32) or \
+       !self.enc_mm(enc, 1, b_xb_attn, lw.wk.a, b_hk, m, lw.wk.rank, lw.wk.in_dim, 1.0.to_f32, 0.0.to_f32) or \
+       !self.enc_mm(enc, 1, b_xb_attn, lw.wv.a, b_hv, m, lw.wv.rank, lw.wv.in_dim, 1.0.to_f32, 0.0.to_f32) or \
+       !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    bqo = lw.wq.bias
+    bko = lw.wk.bias
+    bvo = lw.wv.bias
+    if bqo != nil or bko != nil or bvo != nil
+      if bqo != nil
+        pkbq = PushPacker.new()
+        _ = pkbq.push_u32(lw.wq.out_dim.to_u32).push_u32(m.to_u32)
+        bbq: Array[GpuBuffer] = [b_q, bqo]
+        if !enc.dispatch(@p_bias, bbq.as_slice, pkbq.as_slice(), div_ceil_u32(lw.wq.out_dim.to_u32, 256), m.to_u32, 1)
+          enc.release_sets()
+          return false
+        end
+      end
+      if bko != nil
+        pkbk = PushPacker.new()
+        _ = pkbk.push_u32(lw.wk.out_dim.to_u32).push_u32(m.to_u32)
+        bbk: Array[GpuBuffer] = [@k_buf, bko]
+        if !enc.dispatch(@p_bias, bbk.as_slice, pkbk.as_slice(), div_ceil_u32(lw.wk.out_dim.to_u32, 256), m.to_u32, 1)
+          enc.release_sets()
+          return false
+        end
+      end
+      if bvo != nil
+        pkbv = PushPacker.new()
+        _ = pkbv.push_u32(lw.wv.out_dim.to_u32).push_u32(m.to_u32)
+        bbv: Array[GpuBuffer] = [@v_buf, bvo]
+        if !enc.dispatch(@p_bias, bbv.as_slice, pkbv.as_slice(), div_ceil_u32(lw.wv.out_dim.to_u32, 256), m.to_u32, 1)
+          enc.release_sets()
+          return false
+        end
+      end
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+    end
+    if !self.enc_mm(enc, 1, b_hq, lw.wq.b, b_q, m, lw.wq.out_dim, lw.wq.rank, lw.wq.scale, 1.0.to_f32) or \
+       !self.enc_mm(enc, 1, b_hk, lw.wk.b, @k_buf, m, lw.wk.out_dim, lw.wk.rank, lw.wk.scale, 1.0.to_f32) or \
+       !self.enc_mm(enc, 1, b_hv, lw.wv.b, @v_buf, m, lw.wv.out_dim, lw.wv.rank, lw.wv.scale, 1.0.to_f32) or \
+       !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+
+    pkrp = PushPacker.new()
+    _ = pkrp.push_u32(@model_cfg.n_heads.to_u32).push_u32(@model_cfg.n_kv_heads.to_u32).push_u32(hd.to_u32).push_u32(0).push_f32(theta).push_u32(neox_u).push_u32(m.to_u32)
+    brp: Array[GpuBuffer] = [b_q, @k_buf, @v_buf, b_k_roped, b_v_out]
+    if !enc.dispatch(@p_rope_fwd, brp.as_slice, pkrp.as_slice(), rope_gx, m.to_u32, 1) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    pka = PushPacker.new()
+    _ = pka.push_u32(m.to_u32).push_u32(@model_cfg.n_heads.to_u32).push_u32(@model_cfg.n_kv_heads.to_u32).push_u32(hd.to_u32).push_f32(sc)
+    bat: Array[GpuBuffer] = [b_q, b_k_roped, b_v_out, b_ao, b_lse]
+    if !enc.dispatch(@p_attn_fwd, bat.as_slice, pka.as_slice(), @model_cfg.n_heads.to_u32, m.to_u32, 1) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+
+    if !enc.copy_buffer(x_in, b_x_mid, n_md, 0, 0) or !self.enc_proj_fwd(enc, lw.wo, b_ao, b_ho, @d_tmp, m) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    pkad = PushPacker.new()
+    _ = pkad.push_u32((m * dim).to_u32)
+    ba1: Array[GpuBuffer] = [b_x_mid, @d_tmp]
+    if !enc.dispatch(@p_add, ba1.as_slice, pkad.as_slice(), div_ceil_u32((m * dim).to_u32, 256), 1, 1) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    bfn: Array[GpuBuffer] = [b_x_mid, lw.ffn_norm, b_xb_ffn]
+    if !enc.dispatch(@p_rms_fwd, bfn.as_slice, pkr.as_slice(), m.to_u32, 1, 1) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+
+    if !self.enc_gemm_base(enc, lw.w1.base_w, b_xb_ffn, b_g, m) or \
+       !self.enc_gemm_base(enc, lw.w3.base_w, b_xb_ffn, b_u, m) or \
+       !self.enc_mm(enc, 1, b_xb_ffn, lw.w1.a, b_h1, m, lw.w1.rank, lw.w1.in_dim, 1.0.to_f32, 0.0.to_f32) or \
+       !self.enc_mm(enc, 1, b_xb_ffn, lw.w3.a, b_h3, m, lw.w3.rank, lw.w3.in_dim, 1.0.to_f32, 0.0.to_f32) or \
+       !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    if !self.enc_mm(enc, 1, b_h1, lw.w1.b, b_g, m, lw.w1.out_dim, lw.w1.rank, lw.w1.scale, 1.0.to_f32) or \
+       !self.enc_mm(enc, 1, b_h3, lw.w3.b, b_u, m, lw.w3.out_dim, lw.w3.rank, lw.w3.scale, 1.0.to_f32) or \
+       !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    if !enc.copy_buffer(b_g, @sw_buf, n_mh.to_u64 * 4, 0, 0) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    pksw = PushPacker.new()
+    _ = pksw.push_u32(n_mh)
+    bsw: Array[GpuBuffer] = [@sw_buf, b_u]
+    if !enc.dispatch(@p_sw_fwd, bsw.as_slice, pksw.as_slice(), div_ceil_u32(n_mh, 256), 1, 1) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    if !enc.copy_buffer(b_x_mid, x_out, n_md, 0, 0) or !self.enc_proj_fwd(enc, lw.w2, @sw_buf, b_h2, @d_tmp, m) or !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+    ba2: Array[GpuBuffer] = [x_out, @d_tmp]
+    if !enc.dispatch(@p_add, ba2.as_slice, pkad.as_slice(), div_ceil_u32((m * dim).to_u32, 256), 1, 1)
+      enc.release_sets()
+      return false
+    end
+    enc.submit()
+  end
+
+  # Run one micro-batch forward + backward, accumulating gradients into LoRA dA/dB.
+  # Returns mean cross-entropy loss over valid assistant tokens (scaled by 1.0, not grad_accum).
+  def forward_backward_example(x_embeds: Ptr[F32], targets_shifted: Ptr[I32], m: Usize, inv_accum: F32) -> Result[F32, String]
+    if !self.is_valid() or m == 0 or m > @tcfg.max_seq
+      return Result[F32, String].err("invalid micro-batch length #{m}")
+    end
+    dim = @model_cfg.dim
+    vocab = @model_cfg.vocab_size
+    eps = @model_cfg.rms_norm_eps.to_f32
+    theta = @model_cfg.rope_theta.to_f32
+    neox_u: U32 = 0
+    if @model_cfg.rope_neox
+      neox_u = 1
+    end
+    hd = @model_cfg.head_dim()
+    sc = (1.0 / math_ops.sqrt_f64(hd.to_f64)).to_f32
+    q_pairs = @model_cfg.n_heads * (hd >> 1)
+    k_pairs = @model_cfg.n_kv_heads * (hd >> 1)
+    rope_gx = div_ceil_u32((q_pairs + k_pairs).to_u32, 64)
+
+    valid_cnt: Usize = 0
+    ti: Usize = 0
+    while ti < m
+      if targets_shifted[ti] >= 0
+        valid_cnt += 1
+      end
+      ti += 1
+    end
+    if valid_cnt == 0
+      return Result[F32, String].ok(0.0.to_f32)
+    end
+    inv_w = inv_accum / valid_cnt.to_f32
+
+    # Upload embedded input [M, dim] into saved_x[0]
+    if !@saved_x[0].upload_raw(bitcast[Ptr[U8]](x_embeds), (m * dim * 4).to_u64, 0)
+      return Result[F32, String].err("failed uploading input embeddings")
+    end
+
+    # Forward pass saving layer inputs (and full activations when @use_act_cache is true)
+    t0 = time.monotonic_ms()
+    li: Usize = 0
+    while li < @layers.len
+      dst_x = @x_final
+      if li + 1 < @layers.len
+        dst_x = @saved_x[li + 1]
+      end
+      if !self.run_layer_fwd(li, @saved_x[li], dst_x, m, @use_act_cache)
+        return Result[F32, String].err("layer #{li} forward failed")
+      end
+      li += 1
+    end
+    t1 = time.monotonic_ms()
+    @ms_fwd += (t1 - t0).to_u64
+
+    # Final RMSNorm -> xb_attn holds x_normed
+    dev = @tgpu.raw_device()
+    enc_fn = dev.begin_compute()
+    if enc_fn == nil
+      return Result[F32, String].err("begin_compute failed")
+    end
+    pkr = PushPacker.new()
+    _ = pkr.push_u32(dim.to_u32).push_f32(eps).push_u32(0)
+    bfinal: Array[GpuBuffer] = [@x_final, @out_norm, @xb_attn]
+    if !enc_fn.dispatch(@p_rms_fwd, bfinal.as_slice, pkr.as_slice(), m.to_u32, 1, 1) or !enc_fn.submit()
+      return Result[F32, String].err("final rmsnorm failed")
+    end
+
+    # Chunked lm_head + cross-entropy + dx_final accumulation into @d_tmp
+    _ = zero_gpu_buf(dev, @p_zero, @d_tmp, m * dim)
+    total_loss: F32 = 0.0.to_f32
+    pos: Usize = 0
+    while pos < m
+      cl = m - pos
+      if cl > @tcfg.ce_chunk
+        cl = @tcfg.ce_chunk
+      end
+      chunk_valid = false
+      ci: Usize = 0
+      while ci < cl
+        if targets_shifted[pos + ci] >= 0
+          chunk_valid = true
+          break
+        end
+        ci += 1
+      end
+      if chunk_valid
+        if !@ce_tgts.upload_raw(bitcast[Ptr[U8]](&targets_shifted[pos]), (cl * 4).to_u64, 0)
+          return Result[F32, String].err("upload ce_tgts failed")
+        end
+        ec = dev.begin_compute()
+        if ec == nil
+          return Result[F32, String].err("ce begin_compute failed")
+        end
+        if !ec.copy_buffer(@xb_attn, @ce_dx_chunk, (cl * dim * 4).to_u64, (pos * dim * 4).to_u64, 0) or !ec.barrier()
+          ec.release_sets()
+          return Result[F32, String].err("ce copy chunk failed")
+        end
+        if !self.enc_gemm_base(ec, @lm_head, @ce_dx_chunk, @ce_logits, cl) or !ec.barrier()
+          ec.release_sets()
+          return Result[F32, String].err("ce lm_head fwd failed")
+        end
+        pkce = PushPacker.new()
+        _ = pkce.push_u32(cl.to_u32).push_u32(vocab.to_u32).push_f32(inv_w)
+        bces: Array[GpuBuffer] = [@ce_logits, @ce_tgts, @ce_dlogits, @ce_losses]
+        if !ec.dispatch(@p_ce, bces.as_slice, pkce.as_slice(), cl.to_u32, 1, 1) or !ec.barrier()
+          ec.release_sets()
+          return Result[F32, String].err("ce_fwd_bwd failed")
+        end
+        if !self.enc_gemm_t_base(ec, @lm_head, @ce_dlogits, @ce_dx_chunk, cl) or !ec.barrier()
+          ec.release_sets()
+          return Result[F32, String].err("ce lm_head bwd failed")
+        end
+        if !ec.copy_buffer(@ce_dx_chunk, @d_tmp, (cl * dim * 4).to_u64, 0, (pos * dim * 4).to_u64)
+          ec.release_sets()
+          return Result[F32, String].err("ce copy dx back failed")
+        end
+        if !ec.submit()
+          return Result[F32, String].err("ce submit failed")
+        end
+        lv = @ce_losses.download_f32(cl)
+        lk: Usize = 0
+        while lk < lv.len
+          total_loss += lv[lk]
+          lk += 1
+        end
+      end
+      pos += cl
+    end
+
+    # Final RMSNorm backward -> @dx_cur
+    enb = dev.begin_compute()
+    if enb == nil
+      return Result[F32, String].err("out_norm bwd begin_compute failed")
+    end
+    pkrb = PushPacker.new()
+    _ = pkrb.push_u32(dim.to_u32).push_f32(eps)
+    bb_f: Array[GpuBuffer] = [@x_final, @out_norm, @d_tmp, @dx_cur]
+    if !enb.dispatch(@p_rms_bwd, bb_f.as_slice, pkrb.as_slice(), m.to_u32, 1, 1) or !enb.submit()
+      return Result[F32, String].err("out_norm bwd failed")
+    end
+
+    # Reverse layer loop (uses cached activations if enabled; recomputes otherwise)
+    t2 = time.monotonic_ms()
+    @ms_ce += (t2 - t1).to_u64
+    rli = @layers.len
+    while rli > 0
+      rli -= 1
+      lw = @layers[rli]
+      b_xb_attn = @xb_attn
+      b_x_mid = @x_mid
+      b_xb_ffn = @xb_ffn
+      b_q = @q_buf
+      b_k_roped = @dk
+      b_v_out = @dv
+      b_ao = @attn_out
+      b_lse = @attn_lse
+      b_g = @g_buf
+      b_u = @u_buf
+      b_hq = @hq
+      b_hk = @hk
+      b_hv = @hv
+      b_ho = @ho
+      b_h1 = @h1
+      b_h3 = @h3
+      b_h2 = @h2
+      if @use_act_cache and rli < @acts.len
+        ac = @acts[rli]
+        b_xb_attn = ac.xb_attn
+        b_x_mid = ac.x_mid
+        b_xb_ffn = ac.xb_ffn
+        b_q = ac.q_buf
+        b_k_roped = ac.k_roped
+        b_v_out = ac.v_buf
+        b_ao = ac.attn_out
+        b_lse = ac.attn_lse
+        b_g = ac.g_buf
+        b_u = ac.u_buf
+        b_hq = ac.hq
+        b_hk = ac.hk
+        b_hv = ac.hv
+        b_ho = ac.ho
+        b_h1 = ac.h1
+        b_h3 = ac.h3
+        b_h2 = ac.h2
+      else
+        if !self.run_layer_fwd(rli, @saved_x[rli], @d_tmp, m, false)
+          return Result[F32, String].err("layer #{rli} recompute failed")
+        end
+      end
+
+      eb_opt = dev.begin_compute()
+      if eb_opt == nil
+        return Result[F32, String].err("layer #{rli} bwd begin_compute failed")
+      end
+      eb = eb_opt
+      n_mh = (m * @model_cfg.hidden_dim).to_u32
+      pka_m = PushPacker.new()
+      _ = pka_m.push_u32((m * dim).to_u32)
+
+      if !eb.copy_buffer(@dx_cur, @dx_mid, (m * dim * 4).to_u64, 0, 0)
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} copy dx_mid failed")
+      end
+      if @use_act_cache and rli < @acts.len
+        if !eb.copy_buffer(b_g, @sw_buf, n_mh.to_u64 * 4, 0, 0) or !eb.barrier()
+          eb.release_sets()
+          return Result[F32, String].err("layer #{rli} copy sw_buf failed")
+        end
+        pksw = PushPacker.new()
+        _ = pksw.push_u32(n_mh)
+        bswf: Array[GpuBuffer] = [@sw_buf, b_u]
+        if !eb.dispatch(@p_sw_fwd, bswf.as_slice, pksw.as_slice(), div_ceil_u32(n_mh, 256), 1, 1)
+          eb.release_sets()
+          return Result[F32, String].err("layer #{rli} sw_buf recompute failed")
+        end
+      end
+      if !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} bwd prep barrier failed")
+      end
+
+      if !self.enc_proj_bwd(eb, lw.w2, @sw_buf, b_h2, @dx_cur, @d_tmp, false, m) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} w2 bwd failed")
+      end
+      pkswb = PushPacker.new()
+      _ = pkswb.push_u32(n_mh)
+      bswb: Array[GpuBuffer] = [b_g, b_u, @d_tmp, @dg, @du]
+      if !eb.dispatch(@p_sw_bwd, bswb.as_slice, pkswb.as_slice(), div_ceil_u32(n_mh, 256), 1, 1) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} swiglu bwd failed")
+      end
+      if !self.enc_proj_bwd(eb, lw.w1, b_xb_ffn, b_h1, @dg, @d_tmp, false, m) or !eb.barrier() or \
+         !self.enc_proj_bwd(eb, lw.w3, b_xb_ffn, b_h3, @du, @d_tmp, true, m) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} w1/w3 bwd failed")
+      end
+      bfnb: Array[GpuBuffer] = [b_x_mid, lw.ffn_norm, @d_tmp, @dx_cur]
+      if !eb.dispatch(@p_rms_bwd, bfnb.as_slice, pkrb.as_slice(), m.to_u32, 1, 1) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} ffn_norm bwd failed")
+      end
+      bam: Array[GpuBuffer] = [@dx_mid, @dx_cur]
+      if !eb.dispatch(@p_add, bam.as_slice, pka_m.as_slice(), div_ceil_u32((m * dim).to_u32, 256), 1, 1) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} dx_mid add failed")
+      end
+
+      if !eb.copy_buffer(@dx_mid, @dx_cur, (m * dim * 4).to_u64, 0, 0) or \
+         !self.enc_proj_bwd(eb, lw.wo, b_ao, b_ho, @dx_mid, @d_tmp, false, m) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} wo bwd failed")
+      end
+      pka = PushPacker.new()
+      _ = pka.push_u32(m.to_u32).push_u32(@model_cfg.n_heads.to_u32).push_u32(@model_cfg.n_kv_heads.to_u32).push_u32(hd.to_u32).push_f32(sc)
+      bdq_b: Array[GpuBuffer] = [b_q, b_k_roped, b_v_out, b_ao, @d_tmp, b_lse, @attn_d, @dq]
+      if !eb.dispatch(@p_attn_dq, bdq_b.as_slice, pka.as_slice(), @model_cfg.n_heads.to_u32, m.to_u32, 1) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} attn_bwd_dq failed")
+      end
+      bdkv_b: Array[GpuBuffer] = [b_q, b_k_roped, b_v_out, @d_tmp, b_lse, @attn_d, @k_buf, @v_buf]
+      if !eb.dispatch(@p_attn_dkv, bdkv_b.as_slice, pka.as_slice(), @model_cfg.n_kv_heads.to_u32, m.to_u32, 1) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} attn_bwd_dkv failed")
+      end
+      pkrpb = PushPacker.new()
+      _ = pkrpb.push_u32(@model_cfg.n_heads.to_u32).push_u32(@model_cfg.n_kv_heads.to_u32).push_u32(hd.to_u32).push_u32(0).push_f32(theta).push_u32(neox_u).push_u32(m.to_u32)
+      brpb: Array[GpuBuffer] = [@dq, @k_buf]
+      if !eb.dispatch(@p_rope_bwd, brpb.as_slice, pkrpb.as_slice(), rope_gx, m.to_u32, 1) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} rope_bwd failed")
+      end
+      if !self.enc_proj_bwd(eb, lw.wq, b_xb_attn, b_hq, @dq, @d_tmp, false, m) or !eb.barrier() or \
+         !self.enc_proj_bwd(eb, lw.wk, b_xb_attn, b_hk, @k_buf, @d_tmp, true, m) or !eb.barrier() or \
+         !self.enc_proj_bwd(eb, lw.wv, b_xb_attn, b_hv, @v_buf, @d_tmp, true, m) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} wq/wk/wv bwd failed")
+      end
+      banb: Array[GpuBuffer] = [@saved_x[rli], lw.attn_norm, @d_tmp, @d_tmp2]
+      if !eb.dispatch(@p_rms_bwd, banb.as_slice, pkrb.as_slice(), m.to_u32, 1, 1) or !eb.barrier()
+        eb.release_sets()
+        return Result[F32, String].err("layer #{rli} attn_norm bwd failed")
+      end
+      badx: Array[GpuBuffer] = [@dx_cur, @d_tmp2]
+      if !eb.dispatch(@p_add, badx.as_slice, pka_m.as_slice(), div_ceil_u32((m * dim).to_u32, 256), 1, 1) or !eb.submit()
+        return Result[F32, String].err("layer #{rli} bwd submit failed")
+      end
+    end
+    t3 = time.monotonic_ms()
+    @ms_bwd += (t3 - t2).to_u64
+
+    Result[F32, String].ok(total_loss / inv_accum)
+  end
+
+  # Forward-only mean cross-entropy loss over valid assistant tokens (no backward/recompute).
+  def eval_example_loss(x_embeds: Ptr[F32], targets_shifted: Ptr[I32], m: Usize) -> Result[F32, String]
+    if !self.is_valid() or m == 0 or m > @tcfg.max_seq
+      return Result[F32, String].err("invalid eval length #{m}")
+    end
+    dim = @model_cfg.dim
+    vocab = @model_cfg.vocab_size
+    eps = @model_cfg.rms_norm_eps.to_f32
+
+    valid_cnt: Usize = 0
+    ti: Usize = 0
+    while ti < m
+      if targets_shifted[ti] >= 0
+        valid_cnt += 1
+      end
+      ti += 1
+    end
+    if valid_cnt == 0
+      return Result[F32, String].ok(0.0.to_f32)
+    end
+    inv_w = 1.0.to_f32 / valid_cnt.to_f32
+
+    if !@saved_x[0].upload_raw(bitcast[Ptr[U8]](x_embeds), (m * dim * 4).to_u64, 0)
+      return Result[F32, String].err("failed uploading eval embeddings")
+    end
+
+    li: Usize = 0
+    while li < @layers.len
+      dst_x = @x_final
+      if li + 1 < @layers.len
+        dst_x = @saved_x[li + 1]
+      end
+      if !self.run_layer_fwd(li, @saved_x[li], dst_x, m, false)
+        return Result[F32, String].err("eval layer #{li} forward failed")
+      end
+      li += 1
+    end
+
+    dev = @tgpu.raw_device()
+    enc_fn = dev.begin_compute()
+    if enc_fn == nil
+      return Result[F32, String].err("eval begin_compute failed")
+    end
+    pkr = PushPacker.new()
+    _ = pkr.push_u32(dim.to_u32).push_f32(eps).push_u32(0)
+    bfinal: Array[GpuBuffer] = [@x_final, @out_norm, @xb_attn]
+    if !enc_fn.dispatch(@p_rms_fwd, bfinal.as_slice, pkr.as_slice(), m.to_u32, 1, 1) or !enc_fn.submit()
+      return Result[F32, String].err("eval final rmsnorm failed")
+    end
+
+    total_loss: F32 = 0.0.to_f32
+    pos: Usize = 0
+    while pos < m
+      cl = m - pos
+      if cl > @tcfg.ce_chunk
+        cl = @tcfg.ce_chunk
+      end
+      chunk_valid = false
+      ci: Usize = 0
+      while ci < cl
+        if targets_shifted[pos + ci] >= 0
+          chunk_valid = true
+          break
+        end
+        ci += 1
+      end
+      if chunk_valid
+        if !@ce_tgts.upload_raw(bitcast[Ptr[U8]](&targets_shifted[pos]), (cl * 4).to_u64, 0)
+          return Result[F32, String].err("eval upload ce_tgts failed")
+        end
+        ec = dev.begin_compute()
+        if ec == nil
+          return Result[F32, String].err("eval ce begin_compute failed")
+        end
+        if !ec.copy_buffer(@xb_attn, @ce_dx_chunk, (cl * dim * 4).to_u64, (pos * dim * 4).to_u64, 0) or !ec.barrier()
+          ec.release_sets()
+          return Result[F32, String].err("eval ce copy chunk failed")
+        end
+        if !self.enc_gemm_base(ec, @lm_head, @ce_dx_chunk, @ce_logits, cl) or !ec.barrier()
+          ec.release_sets()
+          return Result[F32, String].err("eval ce lm_head fwd failed")
+        end
+        pkce = PushPacker.new()
+        _ = pkce.push_u32(cl.to_u32).push_u32(vocab.to_u32).push_f32(inv_w)
+        bces: Array[GpuBuffer] = [@ce_logits, @ce_tgts, @ce_dlogits, @ce_losses]
+        if !ec.dispatch(@p_ce, bces.as_slice, pkce.as_slice(), cl.to_u32, 1, 1) or !ec.submit()
+          return Result[F32, String].err("eval ce_fwd_bwd failed")
+        end
+        lv = @ce_losses.download_f32(cl)
+        lk: Usize = 0
+        while lk < lv.len
+          total_loss += lv[lk]
+          lk += 1
+        end
+      end
+      pos += cl
+    end
+    Result[F32, String].ok(total_loss)
+  end
+
+  def optimizer_step(lr_override: F32) -> F32
+    t0 = time.monotonic_ms()
+    dev = @tgpu.raw_device()
+    projs = self.all_projs()
+    sq_sum: F64 = 0.0
+    total_wg: Usize = 0
+    pi: Usize = 0
+    while pi < projs.len
+      enc_opt = dev.begin_compute()
+      if enc_opt == nil
+        return 0.0.to_f32
+      end
+      enc = enc_opt
+      bcount: Usize = 0
+      while pi < projs.len and bcount < 30
+        pr = projs[pi]
+        na = pr.rank * pr.in_dim
+        nb = pr.out_dim * pr.rank
+        wga = div_ceil_u32(na.to_u32, 256).to_usize
+        wgb = div_ceil_u32(nb.to_u32, 256).to_usize
+        if total_wg + wga + wgb > @norm_all_cap
+          break
+        end
+        pka = PushPacker.new()
+        _ = pka.push_u32(na.to_u32)
+        bsa: Array[GpuBuffer] = [pr.da, @norm_partials]
+        if !enc.dispatch(@p_gnorm, bsa.as_slice, pka.as_slice(), wga.to_u32, 1, 1) or !enc.barrier() or \
+           !enc.copy_buffer(@norm_partials, @norm_all, (wga * 4).to_u64, 0, (total_wg * 4).to_u64) or !enc.barrier()
+          enc.release_sets()
+          return 0.0.to_f32
+        end
+        total_wg += wga
+        pkb = PushPacker.new()
+        _ = pkb.push_u32(nb.to_u32)
+        bsb: Array[GpuBuffer] = [pr.db, @norm_partials]
+        if !enc.dispatch(@p_gnorm, bsb.as_slice, pkb.as_slice(), wgb.to_u32, 1, 1) or !enc.barrier() or \
+           !enc.copy_buffer(@norm_partials, @norm_all, (wgb * 4).to_u64, 0, (total_wg * 4).to_u64) or !enc.barrier()
+          enc.release_sets()
+          return 0.0.to_f32
+        end
+        total_wg += wgb
+        pi += 1
+        bcount += 1
+      end
+      if !enc.submit()
+        return 0.0.to_f32
+      end
+    end
+    if total_wg > 0
+      all_p = @norm_all.download_f32(total_wg)
+      for v in all_p
+        sq_sum += v.to_f64
+      end
+    end
+    gnorm = math_ops.sqrt_f64(sq_sum).to_f32
+    clip_scale: F32 = 1.0.to_f32
+    if @tcfg.grad_clip > 0.0.to_f32 and gnorm > @tcfg.grad_clip
+      clip_scale = @tcfg.grad_clip / gnorm
+    end
+
+    @step_count += 1
+    b1t = math_ops.pow_f64(@tcfg.beta1.to_f64, @step_count.to_f64)
+    b2t = math_ops.pow_f64(@tcfg.beta2.to_f64, @step_count.to_f64)
+    bc1_inv = (1.0 / (1.0 - b1t)).to_f32
+    bc2_sqrt_inv = (1.0 / math_ops.sqrt_f64(1.0 - b2t)).to_f32
+
+    pi = 0
+    while pi < projs.len
+      enc_opt = dev.begin_compute()
+      if enc_opt == nil
+        return gnorm
+      end
+      enc = enc_opt
+      bcount: Usize = 0
+      while pi < projs.len and bcount < 30
+        pr = projs[pi]
+        na = pr.rank * pr.in_dim
+        nb = pr.out_dim * pr.rank
+        pka = PushPacker.new()
+        _ = pka.push_u32(na.to_u32).push_f32(lr_override).push_f32(@tcfg.beta1).push_f32(@tcfg.beta2).push_f32(bc1_inv).push_f32(bc2_sqrt_inv).push_f32(@tcfg.weight_decay).push_f32(@tcfg.eps).push_f32(clip_scale)
+        bsa: Array[GpuBuffer] = [pr.a, pr.da, pr.ma, pr.va]
+        if !enc.dispatch(@p_adamw, bsa.as_slice, pka.as_slice(), div_ceil_u32(na.to_u32, 256), 1, 1)
+          enc.release_sets()
+          return gnorm
+        end
+        pkb = PushPacker.new()
+        _ = pkb.push_u32(nb.to_u32).push_f32(lr_override).push_f32(@tcfg.beta1).push_f32(@tcfg.beta2).push_f32(bc1_inv).push_f32(bc2_sqrt_inv).push_f32(@tcfg.weight_decay).push_f32(@tcfg.eps).push_f32(clip_scale)
+        bsb: Array[GpuBuffer] = [pr.b, pr.db, pr.mb, pr.vb]
+        if !enc.dispatch(@p_adamw, bsb.as_slice, pkb.as_slice(), div_ceil_u32(nb.to_u32, 256), 1, 1)
+          enc.release_sets()
+          return gnorm
+        end
+        pi += 1
+        bcount += 1
+      end
+      _ = enc.submit()
+    end
+    @ms_opt += (time.monotonic_ms() - t0).to_u64
+    gnorm
+  end
+
+  def export_adapter(out_path: String, display_name: String, base_model: String) -> Result[U64, String]
+    out_layers = Array[hltlora.LoraLayerWeights].new()
+    for pr in self.all_projs()
+      av = pr.a.download_f32(pr.rank * pr.in_dim)
+      bv = pr.b.download_f32(pr.out_dim * pr.rank)
+      out_layers.push(hltlora.LoraLayerWeights.new(pr.layer_idx, pr.target, pr.in_dim, pr.out_dim, pr.rank, pr.alpha, av, bv))
+    end
+    ad = hltlora.LoraAdapter.new(@tcfg.rank, @tcfg.alpha, display_name, base_model, out_layers)
+    hltlora.save_lora_adapter(ad, out_path)
+  end
+
+  def destroy() -> Void
+    if !@valid
+      return
+    end
+    @valid = false
+    for l in @layers
+      l.destroy(@tgpu)
+    end
+    for ac in @acts
+      ac.destroy()
+    end
+    @out_norm.destroy()
+    @tgpu.release_weight_buffer(@lm_head)
+    for sx in @saved_x
+      sx.destroy()
+    end
+    @x_final.destroy()
+    @x_mid.destroy()
+    @xb_attn.destroy()
+    @xb_ffn.destroy()
+    @q_buf.destroy()
+    @k_buf.destroy()
+    @v_buf.destroy()
+    @attn_out.destroy()
+    @attn_lse.destroy()
+    @attn_d.destroy()
+    @g_buf.destroy()
+    @u_buf.destroy()
+    @sw_buf.destroy()
+    @hq.destroy()
+    @hk.destroy()
+    @hv.destroy()
+    @ho.destroy()
+    @h1.destroy()
+    @h3.destroy()
+    @h2.destroy()
+    @dx_cur.destroy()
+    @dx_mid.destroy()
+    @d_tmp.destroy()
+    @d_tmp2.destroy()
+    @dq.destroy()
+    @dk.destroy()
+    @dv.destroy()
+    @dg.destroy()
+    @du.destroy()
+    @d_h.destroy()
+    @ce_logits.destroy()
+    @ce_dlogits.destroy()
+    @ce_tgts.destroy()
+    @ce_losses.destroy()
+    @ce_dx_chunk.destroy()
+    @norm_partials.destroy()
+    @norm_all.destroy()
+    @tgpu.destroy()
+  end
+end
+
+def open_lora_trainer(
+  w: hltw.TransformerWeights,
+  tcfg: LoraTrainConfig,
+  device_index: I32 = -1
+) -> Result[LoraTrainer, String]
+  tgpu_opt = hltgpu.open_tensor_gpu(device_index, false)
+  if tgpu_opt == nil
+    return Result[LoraTrainer, String].err("no hardware Vulkan GPU available for LoRA training")
+  end
+  tgpu = tgpu_opt
+  dev = tgpu.raw_device()
+  cfg = w.cfg()
+  if tcfg.rank == 0 or tcfg.max_seq == 0 or tcfg.ce_chunk == 0
+    tgpu.destroy()
+    return Result[LoraTrainer, String].err("invalid LoRA config (rank/max_seq/ce_chunk must be > 0)")
+  end
+  if cfg.head_dim() > 512
+    tgpu.destroy()
+    return Result[LoraTrainer, String].err("head_dim #{cfg.head_dim()} exceeds attention kernel limit 512")
+  end
+  dim = cfg.dim
+  hdim = cfg.hidden_dim
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+  ms = tcfg.max_seq
+  r = tcfg.rank
+  vocab = cfg.vocab_size
+  q_or_dim = q_dim
+  if dim > q_or_dim
+    q_or_dim = dim
+  end
+  q_or_h = hdim
+  if q_or_dim > q_or_h
+    q_or_h = q_or_dim
+  end
+
+  p_zero = dev.get_or_create_pipeline("tr_zero", kernel_vec_zero_f32_builder())
+  p_rms_fwd = dev.get_or_create_pipeline("hlt_pf_rmsnorm_256", hltpf.kernel_prefill_rmsnorm_f32_builder(256))
+  p_rms_bwd = dev.get_or_create_pipeline("tr_rms_bwd", kernel_rmsnorm_bwd_dx_f32_builder())
+  p_bias = dev.get_or_create_pipeline("hlt_pf_bias_256", hltpf.kernel_prefill_bias_add_f32_builder(256))
+  p_rope_fwd = dev.get_or_create_pipeline("hlt_pf_rope_kv_64", hltpf.kernel_prefill_rope_kv_write_f32_builder(64))
+  p_rope_bwd = dev.get_or_create_pipeline("tr_rope_bwd", kernel_rope_bwd_f32_builder())
+  p_attn_fwd = dev.get_or_create_pipeline("tr_attn_fwd", kernel_attn_fwd_lse_f32_builder())
+  p_attn_dq = dev.get_or_create_pipeline("tr_attn_dq", kernel_attn_bwd_dq_f32_builder())
+  p_attn_dkv = dev.get_or_create_pipeline("tr_attn_dkv", kernel_attn_bwd_dkv_f32_builder())
+  p_sw_fwd = dev.get_or_create_pipeline("hlt_graph_swiglu_in_256", hltgg.kernel_graph_swiglu_inplace_f32_builder(256))
+  p_sw_bwd = dev.get_or_create_pipeline("tr_sw_bwd", kernel_swiglu_bwd_f32_builder())
+  p_add = dev.get_or_create_pipeline("hlt_graph_vec_add_in_256", hltgg.kernel_graph_vec_add_inplace_f32_builder(256))
+  p_mm_nn = dev.get_or_create_pipeline("tr_mm_nn", kernel_matmul_ab_f32_builder(0))
+  p_mm_nt = dev.get_or_create_pipeline("tr_mm_nt", kernel_matmul_ab_f32_builder(1))
+  p_mm_tn = dev.get_or_create_pipeline("tr_mm_tn", kernel_matmul_ab_f32_builder(2))
+  p_ce = dev.get_or_create_pipeline("tr_ce", kernel_ce_fwd_bwd_f32_builder())
+  p_adamw = dev.get_or_create_pipeline("tr_adamw", kernel_adamw_step_f32_builder())
+  p_gnorm = dev.get_or_create_pipeline("tr_gnorm", kernel_grad_norm_sq_f32_builder())
+  p_gemm_f32 = dev.get_or_create_pipeline("hlt_gemm_f32_nt_m8", kernel_gemm_f32_nt_builder(8))
+  p_gemm_q4 = dev.get_or_create_pipeline("hlt_gemm_q4k_rep_m8", kernel_gemm_q4k_rep_f32_builder(8))
+  p_gemm_q8 = dev.get_or_create_pipeline("hlt_gemm_q8k_rep_m8", kernel_gemm_q8k_rep_f32_builder(8))
+  p_gemm_t_q4 = dev.get_or_create_pipeline("tr_gemm_t_q4", kernel_gemm_t_q4k_rep_f32_builder(4))
+  p_gemm_t_q8 = dev.get_or_create_pipeline("tr_gemm_t_q8", kernel_gemm_t_q8k_rep_f32_builder(4))
+  p_wmma_q4: ComputePipeline? = nil
+  p_wmma_t_q4: ComputePipeline? = nil
+  use_wmma = false
+  if dev.info().supports_coop_mat_f16
+    pwf = dev.get_or_create_pipeline_sg("tr_wmma_q4", kernel_gemm_wmma_q4k_rep_f32_builder(), 32)
+    pwb = dev.get_or_create_pipeline_sg("tr_wmma_t_q4", kernel_gemm_t_wmma_q4k_rep_f32_builder(), 32)
+    if pwf != nil and pwb != nil
+      p_wmma_q4 = pwf
+      p_wmma_t_q4 = pwb
+      use_wmma = true
+    end
+  end
+
+  if p_zero == nil or p_rms_fwd == nil or p_rms_bwd == nil or p_bias == nil or p_rope_fwd == nil or \
+     p_rope_bwd == nil or p_attn_fwd == nil or p_attn_dq == nil or p_attn_dkv == nil or p_sw_fwd == nil or \
+     p_sw_bwd == nil or p_add == nil or p_mm_nn == nil or p_mm_nt == nil or p_mm_tn == nil or \
+     p_ce == nil or p_adamw == nil or p_gnorm == nil or p_gemm_f32 == nil or p_gemm_q4 == nil or \
+     p_gemm_q8 == nil or p_gemm_t_q4 == nil or p_gemm_t_q8 == nil
+    tgpu.destroy()
+    return Result[LoraTrainer, String].err("failed compiling LoRA training Vulkan pipelines")
+  end
+
+  gen = rng_seed(tcfg.seed)
+  qm = w.quant_mode
+  empty_f32 = Array[F32].new().as_slice
+  layers = Array[LoraGpuLayer].new()
+  li: Usize = 0
+  while li < w.layers.len
+    lw = w.layers[li]
+    an = hltgg.upload_f32_device_buf(dev, lw.attn_norm)
+    fn_w = hltgg.upload_f32_device_buf(dev, lw.ffn_norm)
+    wq = init_lora_proj(tgpu, p_zero, li, "q_proj", lw.wq, lw.bq, qm, r, tcfg.alpha, &gen)
+    wk = init_lora_proj(tgpu, p_zero, li, "k_proj", lw.wk, lw.bk, qm, r, tcfg.alpha, &gen)
+    wv = init_lora_proj(tgpu, p_zero, li, "v_proj", lw.wv, lw.bv, qm, r, tcfg.alpha, &gen)
+    wo = init_lora_proj(tgpu, p_zero, li, "o_proj", lw.wo, empty_f32, qm, r, tcfg.alpha, &gen)
+    w1 = init_lora_proj(tgpu, p_zero, li, "gate_proj", lw.w1, empty_f32, qm, r, tcfg.alpha, &gen)
+    w3 = init_lora_proj(tgpu, p_zero, li, "up_proj", lw.w3, empty_f32, qm, r, tcfg.alpha, &gen)
+    w2 = init_lora_proj(tgpu, p_zero, li, "down_proj", lw.w2, empty_f32, qm, r, tcfg.alpha, &gen)
+    if an == nil or fn_w == nil or wq == nil or wk == nil or wv == nil or wo == nil or w1 == nil or w3 == nil or w2 == nil
+      tgpu.destroy()
+      return Result[LoraTrainer, String].err("failed uploading layer #{li} weights/LoRA buffers")
+    end
+    layers.push(LoraGpuLayer.new(an, fn_w, wq, wk, wv, wo, w1, w3, w2))
+    li += 1
+  end
+
+  out_norm = hltgg.upload_f32_device_buf(dev, w.out_norm)
+  lm_eff = qm
+  if w.lm_head.eff_mode >= 0
+    lm_eff = w.lm_head.eff_mode
+  end
+  lm_opt: hltgpu.GpuWeightBuffer? = nil
+  if lm_eff == hltq.gemv_mode_f32
+    lm_opt = tgpu.upload_weights_f32(w.lm_head.f32_data.ptr, w.lm_head.rows, w.lm_head.cols)
+  elsif lm_eff == hltq.gemv_mode_q4k_rep
+    lm_opt = tgpu.upload_weights_q4_k_rep(w.lm_head.q_data.ptr, w.lm_head.rows, w.lm_head.cols)
+  elsif lm_eff == hltq.gemv_mode_q8k_rep
+    lm_opt = tgpu.upload_weights_q8_k_rep(w.lm_head.q_data.ptr, w.lm_head.rows, w.lm_head.cols)
+  end
+  if out_norm == nil or lm_opt == nil
+    tgpu.destroy()
+    return Result[LoraTrainer, String].err("failed uploading out_norm / lm_head")
+  end
+
+  saved_x = Array[GpuBuffer].new()
+  si: Usize = 0
+  while si < w.layers.len
+    sb = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+    if sb == nil
+      tgpu.destroy()
+      return Result[LoraTrainer, String].err("failed allocating checkpoint buffer #{si}")
+    end
+    saved_x.push(sb)
+    si += 1
+  end
+
+  max_w_dim = hdim
+  if dim > max_w_dim
+    max_w_dim = dim
+  end
+  max_wg = (max_w_dim * r + 255) / 256
+  if max_wg < 64
+    max_wg = 64
+  end
+
+  x_final = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+  x_mid = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+  xb_attn = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+  xb_ffn = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+  q_buf = dev.create_storage_buffer((ms * q_dim * 4).to_u64, false)
+  k_buf = dev.create_storage_buffer((ms * kv_dim * 4).to_u64, false)
+  v_buf = dev.create_storage_buffer((ms * kv_dim * 4).to_u64, false)
+  attn_out = dev.create_storage_buffer((ms * q_dim * 4).to_u64, false)
+  attn_lse = dev.create_storage_buffer((ms * cfg.n_heads * 4).to_u64, false)
+  attn_d = dev.create_storage_buffer((ms * cfg.n_heads * 4).to_u64, false)
+  g_buf = dev.create_storage_buffer((ms * hdim * 4).to_u64, false)
+  u_buf = dev.create_storage_buffer((ms * hdim * 4).to_u64, false)
+  sw_buf = dev.create_storage_buffer((ms * hdim * 4).to_u64, false)
+  hq = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+  hk = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+  hv = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+  ho = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+  h1 = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+  h3 = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+  h2 = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+  dx_cur = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+  dx_mid = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+  d_tmp = dev.create_storage_buffer((ms * q_or_h * 4).to_u64, false)
+  d_tmp2 = dev.create_storage_buffer((ms * q_or_h * 4).to_u64, false)
+  dq = dev.create_storage_buffer((ms * q_dim * 4).to_u64, false)
+  dk = dev.create_storage_buffer((ms * kv_dim * 4).to_u64, false)
+  dv = dev.create_storage_buffer((ms * kv_dim * 4).to_u64, false)
+  dg = dev.create_storage_buffer((ms * hdim * 4).to_u64, false)
+  du = dev.create_storage_buffer((ms * hdim * 4).to_u64, false)
+  d_h = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+  ce_logits = dev.create_storage_buffer((tcfg.ce_chunk * vocab * 4).to_u64, false)
+  ce_dlogits = dev.create_storage_buffer((tcfg.ce_chunk * vocab * 4).to_u64, false)
+  ce_tgts = dev.create_storage_buffer((tcfg.ce_chunk * 4).to_u64, true)
+  ce_losses = dev.create_storage_buffer((tcfg.ce_chunk * 4).to_u64, false)
+  ce_dx_chunk = dev.create_storage_buffer((tcfg.ce_chunk * dim * 4).to_u64, false)
+  norm_all_cap: Usize = 0
+  for l in layers
+    for pr in l.all_projs()
+      norm_all_cap += div_ceil_u32((pr.rank * pr.in_dim).to_u32, 256).to_usize
+      norm_all_cap += div_ceil_u32((pr.out_dim * pr.rank).to_u32, 256).to_usize
+    end
+  end
+  if norm_all_cap < 64
+    norm_all_cap = 64
+  end
+
+  per_layer_act_bytes: U64 = (ms * (dim * 3 + q_dim * 2 + kv_dim * 2 + cfg.n_heads + hdim * 2 + r * 7)).to_u64 * 4
+  total_act_bytes: U64 = per_layer_act_bytes * w.layers.len.to_u64
+  vram_total = dev.info().vram_bytes
+  use_act_cache = (total_act_bytes > 0 and total_act_bytes <= (vram_total * 40) / 100)
+  acts = Array[LayerActs].new()
+  if use_act_cache
+    ai: Usize = 0
+    while ai < w.layers.len
+      a_xba = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+      a_xm = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+      a_xbf = dev.create_storage_buffer((ms * dim * 4).to_u64, false)
+      a_q = dev.create_storage_buffer((ms * q_dim * 4).to_u64, false)
+      a_kr = dev.create_storage_buffer((ms * kv_dim * 4).to_u64, false)
+      a_v = dev.create_storage_buffer((ms * kv_dim * 4).to_u64, false)
+      a_ao = dev.create_storage_buffer((ms * q_dim * 4).to_u64, false)
+      a_lse = dev.create_storage_buffer((ms * cfg.n_heads * 4).to_u64, false)
+      a_g = dev.create_storage_buffer((ms * hdim * 4).to_u64, false)
+      a_u = dev.create_storage_buffer((ms * hdim * 4).to_u64, false)
+      a_hq = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+      a_hk = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+      a_hv = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+      a_ho = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+      a_h1 = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+      a_h3 = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+      a_h2 = dev.create_storage_buffer((ms * r * 4).to_u64, false)
+      if a_xba == nil or a_xm == nil or a_xbf == nil or a_q == nil or a_kr == nil or a_v == nil or \
+         a_ao == nil or a_lse == nil or a_g == nil or a_u == nil or a_hq == nil or a_hk == nil or \
+         a_hv == nil or a_ho == nil or a_h1 == nil or a_h3 == nil or a_h2 == nil
+        for ac in acts
+          ac.destroy()
+        end
+        acts = Array[LayerActs].new()
+        use_act_cache = false
+        break
+      end
+      acts.push(LayerActs.new(a_xba, a_xm, a_xbf, a_q, a_kr, a_v, a_ao, a_lse, a_g, a_u, a_hq, a_hk, a_hv, a_ho, a_h1, a_h3, a_h2))
+      ai += 1
+    end
+  end
+
+  norm_partials = dev.create_storage_buffer((max_wg * 4).to_u64, false)
+  norm_all = dev.create_storage_buffer((norm_all_cap * 4).to_u64, false)
+
+  if x_final == nil or x_mid == nil or xb_attn == nil or xb_ffn == nil or q_buf == nil or k_buf == nil or \
+     v_buf == nil or attn_out == nil or attn_lse == nil or attn_d == nil or g_buf == nil or u_buf == nil or \
+     sw_buf == nil or hq == nil or hk == nil or hv == nil or ho == nil or h1 == nil or h3 == nil or h2 == nil or \
+     dx_cur == nil or dx_mid == nil or d_tmp == nil or d_tmp2 == nil or dq == nil or dk == nil or dv == nil or \
+     dg == nil or du == nil or d_h == nil or ce_logits == nil or ce_dlogits == nil or ce_tgts == nil or \
+     ce_losses == nil or ce_dx_chunk == nil or norm_partials == nil or norm_all == nil
+    tgpu.destroy()
+    return Result[LoraTrainer, String].err("failed allocating LoRA scratch buffers")
+  end
+
+  Result[LoraTrainer, String].ok(
+    LoraTrainer.new(
+      tgpu, cfg, tcfg, layers, acts, use_act_cache, out_norm, lm_opt, saved_x,
+      x_final, x_mid, xb_attn, xb_ffn,
+      q_buf, k_buf, v_buf, attn_out, attn_lse, attn_d,
+      g_buf, u_buf, sw_buf,
+      hq, hk, hv, ho, h1, h3, h2,
+      dx_cur, dx_mid, d_tmp, d_tmp2,
+      dq, dk, dv, dg, du, d_h,
+      ce_logits, ce_dlogits, ce_tgts, ce_losses, ce_dx_chunk, norm_partials, norm_all, norm_all_cap,
+      p_zero, p_rms_fwd, p_rms_bwd, p_bias, p_rope_fwd, p_rope_bwd,
+      p_attn_fwd, p_attn_dq, p_attn_dkv, p_sw_fwd, p_sw_bwd, p_add,
+      p_mm_nn, p_mm_nt, p_mm_tn, p_ce, p_adamw, p_gnorm,
+      p_gemm_f32, p_gemm_q4, p_gemm_q8, p_gemm_t_q4, p_gemm_t_q8,
+      p_wmma_q4, p_wmma_t_q4, use_wmma
+    )
+  )
+end
+
+# Populate shifted next-token embeddings [m, dim] and targets [m] (-100 for masked tokens).
+# Returns m = min(ex.input_ids.len - 1, max_seq).
+def build_example_embeds(
+  embed_tokens: Slice[F32],
+  ex: sft_data.SftExample,
+  dim: Usize,
+  vocab_size: Usize,
+  max_seq: Usize,
+  dst_emb: Ptr[F32],
+  dst_tgts: Ptr[I32]
+) -> Usize
+  if ex.input_ids.len < 2 or max_seq == 0
+    return 0
+  end
+  m = ex.input_ids.len - 1
+  if m > max_seq
+    m = max_seq
+  end
+  i: Usize = 0
+  while i < m
+    hltm.embed_token_into(embed_tokens, ex.input_ids[i], dim, &dst_emb[i * dim])
+    t = ex.targets[i + 1]
+    if t >= 0 and t.to_usize < vocab_size
+      dst_tgts[i] = t
+    else
+      dst_tgts[i] = -100
+    end
+    i += 1
+  end
+  m
+end

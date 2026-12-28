@@ -16,8 +16,15 @@ import channel
 import nnt
 import looped
 import optim
+import "std/fs" as fs
+import "std/path" as path
+import "hltensor/quant" as hltq
+import "hltensor/tokenizer" as hltok
+import "hltensor/weights" as hltw
 import tasks
 import gpu_train
+import sft_data
+import lora_train
 import showcase
 
 def parse_usize_opt(p: ArgParser, key: String, fallback: Usize) -> Usize
@@ -258,7 +265,31 @@ def print_usage() -> Void
   puts("  hlnnt gpu")
   puts("  hlnnt train [options]")
   puts("  hlnnt compare [options]")
+  puts("  hlnnt lora [options]")
+  puts("  hlnnt eval-loss [options]")
   puts("")
+  puts("LoRA SFT Options (lora / eval-loss):")
+  puts("  --model <dir>          Base HF checkpoint directory")
+  puts("  --train <path>         Training ChatML JSONL file")
+  puts("  --val <path>           Validation ChatML JSONL file")
+  puts("  --out <path>           Output LoRA .safetensors path")
+  puts("  --display-name <name>  Adapter display_name metadata (default: Kiln-7B)")
+  puts("  --quant <mode>         q4_k_rep | q8_k_rep | f32 (default: q4_k_rep)")
+  puts("  --rank <N>             LoRA rank r (default: 16)")
+  puts("  --alpha <F>            LoRA scaling alpha (default: 32)")
+  puts("  --seq <N>              Max sequence length (default: 1024)")
+  puts("  --ce-chunk <N>         Chunked cross-entropy rows (default: 64)")
+  puts("  --grad-accum <N>       Micro-batches per AdamW step (default: 8)")
+  puts("  --lr <F>               Peak AdamW learning rate (default: 0.0002)")
+  puts("  --wd <F>               AdamW weight decay (default: 0.01)")
+  puts("  --clip <F>             Global grad norm clip (default: 1.0)")
+  puts("  --epochs <N>           Training epochs (default: 2)")
+  puts("  --max-steps <N>        Stop after N optimizer steps (0 = full epochs)")
+  puts("  --max-examples <N>     Limit loaded train/val examples (0 = all)")
+  puts("  --save-every <N>       Checkpoint save interval in steps (default: 50)")
+  puts("  --val-every <N>        Validation interval in steps (default: 50)")
+  puts("  --threads <N>          Host weight-quantization threads (default: 16)")
+  puts("  --seed <N>             PRNG seed (default: 42)")
   puts("Options:")
   puts("  --task <sorting|addition|reversal|parity>  Task preset (default: sorting)")
   puts("  --model <nnt|looped>   Architecture for info/train (default: nnt)")
@@ -1147,6 +1178,307 @@ def run_compare(p: ArgParser, task: TaskKind) -> I32
   0
 end
 
+def parse_lora_quant_mode(raw: String) -> I32
+  if raw == "f32"
+    return hltq.gemv_mode_f32
+  elsif raw == "q8_k_rep"
+    return hltq.gemv_mode_q8k_rep
+  end
+  hltq.gemv_mode_q4k_rep
+end
+
+def lora_lr_schedule(peak_lr: F64, step: Usize, total_steps: Usize, warmup_steps: Usize) -> F32
+  if total_steps == 0
+    return peak_lr.to_f32
+  end
+  if warmup_steps > 0 and step <= warmup_steps
+    return (peak_lr * (step.to_f64 / warmup_steps.to_f64)).to_f32
+  end
+  if total_steps <= warmup_steps
+    return peak_lr.to_f32
+  end
+  progress = (step - warmup_steps).to_f64 / (total_steps - warmup_steps).to_f64
+  if progress < 0.0
+    progress = 0.0
+  elsif progress > 1.0
+    progress = 1.0
+  end
+  min_lr = peak_lr * 0.1
+  (min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + cos_f64(pi() * progress))).to_f32
+end
+
+def eval_lora_loss(
+  tr: lora_train.LoraTrainer,
+  embed_tokens: Slice[F32],
+  dim: Usize,
+  vocab: Usize,
+  max_seq: Usize,
+  items: Array[sft_data.SftExample],
+  emb_buf: Slice[F32],
+  tgt_buf: Slice[I32]
+) -> F64
+  if items.len == 0
+    return 0.0
+  end
+  loss_sum: F64 = 0.0
+  cnt: Usize = 0
+  i: Usize = 0
+  while i < items.len
+    m = lora_train.build_example_embeds(embed_tokens, items[i], dim, vocab, max_seq, emb_buf.ptr, tgt_buf.ptr)
+    if m > 0
+      r = tr.eval_example_loss(emb_buf.ptr, tgt_buf.ptr, m)
+      match r
+      when .ok(lv)
+        if is_finite_f32(lv)
+          loss_sum += lv.to_f64
+          cnt += 1
+        end
+      when .err(msg)
+        puts("warning: eval example #{i} failed: #{msg}")
+      end
+    end
+    i += 1
+  end
+  if cnt == 0
+    return 0.0
+  end
+  loss_sum / cnt.to_f64
+end
+
+def run_lora(p: ArgParser, eval_only: Bool) -> I32
+  model_dir = p.get_opt_or("model", "")
+  train_path = p.get_opt_or("train", "")
+  val_path = p.get_opt_or("val", "")
+  out_path = p.get_opt_or("out", "adapter.safetensors")
+  display_name = p.get_opt_or("display-name", "Kiln-7B")
+  quant_str = p.get_opt_or("quant", "q4_k_rep")
+  qmode = parse_lora_quant_mode(quant_str)
+  gpu_idx = parse_usize_opt(p, "gpu-index", 9999)
+  dev_idx: I32 = -1
+  if gpu_idx < 100
+    dev_idx = gpu_idx.to_i32
+  end
+
+  rank = max_usize(parse_usize_opt(p, "rank", 16), 1)
+  alpha = parse_f64_decimal(p.get_opt_or("alpha", "32"), 32.0).to_f32
+  max_seq = max_usize(parse_usize_opt(p, "seq", 1024), 4)
+  ce_chunk = max_usize(parse_usize_opt(p, "ce-chunk", 64), 1)
+  grad_accum = max_usize(parse_usize_opt(p, "grad-accum", 8), 1)
+  peak_lr = parse_f64_decimal(p.get_opt_or("lr", "0.0002"), 0.0002)
+  wd = parse_f64_decimal(p.get_opt_or("wd", "0.01"), 0.01).to_f32
+  clip = parse_f64_decimal(p.get_opt_or("clip", "1.0"), 1.0).to_f32
+  epochs = max_usize(parse_usize_opt(p, "epochs", 2), 1)
+  max_steps = parse_usize_opt(p, "max-steps", 0)
+  max_examples = parse_usize_opt(p, "max-examples", 0)
+  save_every = parse_usize_opt(p, "save-every", 50)
+  val_every = parse_usize_opt(p, "val-every", 50)
+  threads = max_usize(parse_usize_opt(p, "threads", 16), 1).to_i32
+  seed_val = parse_u64_opt(p, "seed", 42)
+
+  if model_dir.len == 0
+    puts("error: --model <dir> is required")
+    return 1
+  end
+  if !eval_only and train_path.len == 0
+    puts("error: --train <jsonl> is required")
+    return 1
+  end
+  if eval_only and val_path.len == 0
+    puts("error: --val <jsonl> is required for eval-loss")
+    return 1
+  end
+
+  tok_path = path.join(model_dir, "tokenizer.json")
+  tok_res = hltok.load_tokenizer_json(tok_path)
+  tok_opt: hltok.BpeTokenizer? = nil
+  match tok_res
+  when .ok(t)
+    tok_opt = t
+  when .err(e)
+    puts("error: tokenizer load failed: #{e}")
+    return 1
+  end
+  if tok_opt == nil
+    return 1
+  end
+  tok = tok_opt
+
+  train_items = Array[sft_data.SftExample].new()
+  if !eval_only
+    tr_res = sft_data.load_sft_jsonl(train_path, tok, max_seq + 1, max_examples)
+    match tr_res
+    when .ok(arr)
+      train_items = arr
+    when .err(e)
+      puts("error: #{e}")
+      return 1
+    end
+    if train_items.len == 0
+      puts("error: zero usable training examples in '#{train_path}'")
+      return 1
+    end
+    puts("loaded train=#{train_items.len} examples (max_seq=#{max_seq})")
+  end
+
+  val_items = Array[sft_data.SftExample].new()
+  if val_path.len > 0
+    vr_res = sft_data.load_sft_jsonl(val_path, tok, max_seq + 1, max_examples)
+    match vr_res
+    when .ok(arr)
+      val_items = arr
+    when .err(e)
+      puts("error: #{e}")
+      return 1
+    end
+    puts("loaded val=#{val_items.len} examples")
+  end
+
+  puts("loading base checkpoint '#{model_dir}' (quant=#{quant_str}, threads=#{threads})...")
+  w_res = hltw.load_transformer_weights(model_dir, qmode, threads, max_seq, false)
+  w_opt: hltw.TransformerWeights? = nil
+  match w_res
+  when .ok(wv)
+    w_opt = wv
+  when .err(e)
+    puts("error: checkpoint load failed: #{e}")
+    return 1
+  end
+  if w_opt == nil
+    return 1
+  end
+  w = w_opt
+  defer w.free_mem()
+  cfg = w.cfg()
+
+  tcfg = lora_train.LoraTrainConfig.new(
+    rank, alpha, peak_lr.to_f32, 0.9.to_f32, 0.999.to_f32, 0.00000001.to_f32,
+    wd, clip, max_seq, ce_chunk, grad_accum, seed_val
+  )
+  tr_open = lora_train.open_lora_trainer(w, tcfg, dev_idx)
+  tr_opt: lora_train.LoraTrainer? = nil
+  match tr_open
+  when .ok(trv)
+    tr_opt = trv
+  when .err(e)
+    puts("error: #{e}")
+    return 1
+  end
+  if tr_opt == nil
+    return 1
+  end
+  tr = tr_opt
+  defer tr.destroy()
+
+  emb_buf = Heap.alloc_slice[F32](max_seq * cfg.dim)
+  tgt_buf = Heap.alloc_slice[I32](max_seq)
+  defer Heap.free_slice(emb_buf)
+  defer Heap.free_slice(tgt_buf)
+
+  if eval_only
+    vl = eval_lora_loss(tr, w.embed_tokens, cfg.dim, cfg.vocab_size, max_seq, val_items, emb_buf, tgt_buf)
+    puts("val_loss=#{fmt_f64_4(vl)} examples=#{val_items.len}")
+    return 0
+  end
+
+  steps_per_epoch = (train_items.len + grad_accum - 1) / grad_accum
+  total_steps = steps_per_epoch * epochs
+  if max_steps > 0 and max_steps < total_steps
+    total_steps = max_steps
+  end
+  warmup_steps = total_steps / 10
+  if warmup_steps == 0 and total_steps > 1
+    warmup_steps = 1
+  end
+  puts("lora_trainer ready: display_name=#{display_name} layers=#{cfg.n_layers} dim=#{cfg.dim} rank=#{rank} alpha=#{fmt_f64_2(alpha.to_f64)} act_cache=#{tr.use_act_cache} wmma=#{tr.use_wmma} grad_accum=#{grad_accum} total_steps=#{total_steps} warmup=#{warmup_steps}")
+
+  base_label = path.basename(model_dir)
+  gen = rng_seed(seed_val ^ 0x9E3779B97F4A7C15.to_u64)
+  global_step: Usize = 0
+  total_tokens: U64 = 0
+  t_start = time.monotonic_ms()
+
+  ep: Usize = 0
+  while ep < epochs and (max_steps == 0 or global_step < max_steps)
+    sft_data.shuffle_sft(train_items, &gen)
+    idx: Usize = 0
+    while idx < train_items.len and (max_steps == 0 or global_step < max_steps)
+      if !tr.zero_grads()
+        puts("error: zero_grads failed")
+        return 1
+      end
+      end_idx = idx + grad_accum
+      if end_idx > train_items.len
+        end_idx = train_items.len
+      end
+      micro_n = end_idx - idx
+      inv_accum = (1.0 / micro_n.to_f64).to_f32
+      loss_sum: F64 = 0.0
+      step_toks: U64 = 0
+      mi = idx
+      while mi < end_idx
+        m = lora_train.build_example_embeds(w.embed_tokens, train_items[mi], cfg.dim, cfg.vocab_size, max_seq, emb_buf.ptr, tgt_buf.ptr)
+        if m > 0
+          fb = tr.forward_backward_example(emb_buf.ptr, tgt_buf.ptr, m, inv_accum)
+          match fb
+          when .ok(lv)
+            loss_sum += lv.to_f64
+            step_toks += m.to_u64
+          when .err(msg)
+            puts("error: step #{global_step + 1} ex #{mi} failed: #{msg}")
+            return 1
+          end
+        end
+        mi += 1
+      end
+      global_step += 1
+      total_tokens += step_toks
+      cur_lr = lora_lr_schedule(peak_lr, global_step, total_steps, warmup_steps)
+      gnorm = tr.optimizer_step(cur_lr)
+      elapsed_s = (time.monotonic_ms() - t_start).to_f64 / 1000.0
+      tok_s = 0.0
+      if elapsed_s > 0.0
+        tok_s = total_tokens.to_f64 / elapsed_s
+      end
+      mean_loss = loss_sum / micro_n.to_f64
+      puts("step=#{global_step}/#{total_steps} epoch=#{ep + 1} loss=#{fmt_f64_4(mean_loss)} gnorm=#{fmt_f64_4(gnorm.to_f64)} lr=#{fmt_f64_4(cur_lr.to_f64)} toks=#{step_toks} tok_s=#{fmt_f64_2(tok_s)} ms=[fwd:#{tr.ms_fwd} ce:#{tr.ms_ce} bwd:#{tr.ms_bwd} opt:#{tr.ms_opt}] elapsed=#{fmt_f64_2(elapsed_s)}s")
+      if !is_finite_f64(mean_loss) or !is_finite_f32(gnorm)
+        puts("error: non-finite loss or grad norm detected; aborting")
+        return 1
+      end
+
+      if val_items.len > 0 and val_every > 0 and (global_step % val_every) == 0
+        vl = eval_lora_loss(tr, w.embed_tokens, cfg.dim, cfg.vocab_size, max_seq, val_items, emb_buf, tgt_buf)
+        puts("  val step=#{global_step} loss=#{fmt_f64_4(vl)}")
+      end
+      if save_every > 0 and (global_step % save_every) == 0 and global_step < total_steps
+        sv = tr.export_adapter(out_path, display_name, base_label)
+        match sv
+        when .ok(nb)
+          puts("  saved checkpoint '#{out_path}' (#{nb} bytes)")
+        when .err(msg)
+          puts("warning: checkpoint save failed: #{msg}")
+        end
+      end
+      idx = end_idx
+    end
+    ep += 1
+  end
+
+  if val_items.len > 0
+    vl = eval_lora_loss(tr, w.embed_tokens, cfg.dim, cfg.vocab_size, max_seq, val_items, emb_buf, tgt_buf)
+    puts("final val_loss=#{fmt_f64_4(vl)}")
+  end
+  sv = tr.export_adapter(out_path, display_name, base_label)
+  match sv
+  when .ok(nb)
+    puts("saved final adapter '#{out_path}' (#{nb} bytes)")
+  when .err(msg)
+    puts("error: final adapter save failed: #{msg}")
+    return 1
+  end
+  0
+end
+
 def main() -> I32
   argv = env.args()
   p = ArgParser.new()
@@ -1168,6 +1500,10 @@ def main() -> I32
 
   if cmd == "gpu"
     return run_gpu_info()
+  elsif cmd == "lora"
+    return run_lora(p, false)
+  elsif cmd == "eval-loss"
+    return run_lora(p, true)
   elsif cmd == "help"
     print_usage()
     return 0

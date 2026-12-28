@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Added ChatML SFT JSONL loader reusing `hltensor/tokenizer` with assistant-only `-100` loss masking matching `hlinfer/src/chat_template.hln` (`src/sft_data.hln`).
+- Added pure-H Vulkan LoRA fine-tuning trainer (`src/lora_train.hln`) supporting frozen `Q4_K_REP` / `Q8_K_REP` / `F32` base weights, FP32 rank-r adapters, chunked cross-entropy, zero-atomic causal GQA forward/backward, batched per-layer submissions (parallel Q/K/V and gate/up dispatches, batched `zero_grads`, single-readback `gnorm`, batched `adamw`), automatic VRAM-budgeted activation caching (with checkpointed recompute fallback), automatic `VK_KHR_cooperative_matrix` (`16x16x16` FP16->FP32 `wave32`) WMMA acceleration with scalar fallback, per-phase millisecond timing counters, and atomic `.safetensors` export loadable by `hlinfer --lora`.
+- Added `hlnnt lora` and `hlnnt eval-loss` CLI subcommands (`src/main.hln`) with cosine LR decay and 10% linear warmup, periodic checkpoint saves, and validation loss evaluation; updated `Makefile` (`LIB_MODULES`) and `h.toml` (`hltensor` dependency with local `[patch]` entries).
+- Added live GPU numerical verification (`tests/lora_grad_test.hln`): RoPE forward/backward round-trip (`neox=0` and `neox=1`), step-0 CPU reference parity on a 2-layer GQA + QKV-bias + SwiGLU model, non-zero finite-difference gradient checks across all 7 projections in both layers and 256-dim `Q4_K_REP`, 1-batch AdamW overfit loss drop, and `.safetensors` export/load round-trip.
+- Verified `Qwen2.5-Coder-7B-Instruct` 2-step smoke runs on Linux `x86_64` (`hlc 0.5.3`, AMD Radeon RX 7900 XT / RADV NAVI31, `Q4_K_REP`, `r=16`, `alpha=32`, `seq=512`, `ce_chunk=64`, `grad_accum=2`): progressed from `71.41 tok/s` (`step 1: 14.34s`, `6.25 GiB VRAM`, recompute + per-projection submits) to `111.67 tok/s` (`step 1: 9.17s`, `9.22 GiB VRAM`, batched + `act_cache=true`) to `275.19 tok/s` (`step 1: 3.72s`, `ms=[fwd:1769 ce:89 bwd:1852 opt:6]`, `wmma=true`, `loss=3.1208` vs `3.1205` FP32).
 - Initial H implementation of Neural Network of Transformers (Hamdi and Sasano, 2026).
 - Bias-free pre-norm Transformer block with RMSNorm, causal self-attention, RoPE (base 10,000), and GELU MLP.
 - Synchronous layered grid with Equation (1) state assembly, parameter-free unit-RMS rescaling, zero-state guard, and top-layer mean readout.
