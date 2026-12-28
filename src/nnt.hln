@@ -149,8 +149,18 @@ def nnt_forward(
   grid = nc * td
   p_ptr = model.params.ptr_at(0)
 
-  # Embed input: E(x) = x @ W_in.
+  # Embed input: E(x) = x @ W_in + b_in.
   matmul_f32(x, &p_ptr[model.layout.in_proj_off], ws.e_in.ptr_at(0), seq_len, model.cfg.input_dim, d)
+  b_in = &p_ptr[model.layout.in_bias_off]
+  t_eb: Usize = 0
+  while t_eb < seq_len
+    k_eb: Usize = 0
+    while k_eb < d
+      ws.e_in.set(t_eb * d + k_eb, (ws.e_in.at(t_eb * d + k_eb).to_f64 + b_in[k_eb].to_f64).to_f32)
+      k_eb += 1
+    end
+    t_eb += 1
+  end
 
   # Initialise H^0 = 0.
   zero_f32(ws.h_states.ptr_at(0), grid)
@@ -403,8 +413,18 @@ def nnt_backward(
     pi -= 1
   end
 
-  # Input projection backward.
+  # Input projection backward (W_in and b_in).
   matmul_bwd_f32(x, &p_ptr[model.layout.in_proj_off], ws.d_e_in.ptr_at(0), ws.d_x_unused.ptr_at(0), &g_ptr[model.layout.in_proj_off], seq_len, model.cfg.input_dim, d)
+  db_in = &g_ptr[model.layout.in_bias_off]
+  t_db: Usize = 0
+  while t_db < seq_len
+    k_db: Usize = 0
+    while k_db < d
+      db_in[k_db] = (db_in[k_db].to_f64 + ws.d_e_in.at(t_db * d + k_db).to_f64).to_f32
+      k_db += 1
+    end
+    t_db += 1
+  end
 end
 
 # Forward + BCE loss + backward convenience helper for synchronous tasks.
@@ -445,11 +465,17 @@ def nnt_parity_forward(
   p_ptr = model.params.ptr_at(0)
 
   # Embed all input tokens: [n_tokens, d].
+  b_in_p = &p_ptr[model.layout.in_bias_off]
   s: Usize = 0
   while s < n_tokens
     es = ws.e_in.ptr_at(s * td)
     zero_f32(es, d)
     matmul_f32(&x_tokens[s * model.cfg.input_dim], &p_ptr[model.layout.in_proj_off], &es[d], 1, model.cfg.input_dim, d)
+    kp: Usize = 0
+    while kp < d
+      es[d + kp] = (es[d + kp].to_f64 + b_in_p[kp].to_f64).to_f32
+      kp += 1
+    end
     s += 1
   end
 
@@ -709,6 +735,12 @@ def nnt_parity_fwd_bwd(
       model.cfg.input_dim,
       d
     )
+    db_in_p = &g_ptr[model.layout.in_bias_off]
+    k_pb: Usize = 0
+    while k_pb < d
+      db_in_p[k_pb] = (db_in_p[k_pb].to_f64 + ws.d_e_in.at(d + k_pb).to_f64).to_f32
+      k_pb += 1
+    end
 
     if s == 0
       c: Usize = 0
@@ -744,11 +776,16 @@ def nnt_model_init(cfg: NntConfig, seed_val: U64) -> NntModel
   grads = buf_f32_alloc(layout.total_params)
   gen = rng_seed(seed_val)
 
-  # Input projection W_in: [input_dim, dim].
+  # Input projection W_in: [input_dim, dim] and bias b_in: [dim] (PyTorch nn.Linear init).
   std_in = (1.0 / sqrt_f64(cfg.input_dim.to_f64)).to_f32
   i: Usize = 0
   while i < layout.in_proj_len
     params.set(layout.in_proj_off + i, gen.next_normal_f32(std_in))
+    i += 1
+  end
+  i = 0
+  while i < layout.in_bias_len
+    params.set(layout.in_bias_off + i, gen.next_normal_f32((0.1).to_f32))
     i += 1
   end
 

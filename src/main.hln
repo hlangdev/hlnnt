@@ -1,8 +1,12 @@
-# CLI runner for hlnnt (Neural Network of Transformers in H).
+# CLI runner for hlnnt (Neural Network of Transformers & Looped Transformer in H).
+# Supports CPU and Vulkan GPU training via hlgpu, plus head-to-head length-generalisation
+# comparisons with CSV and 16:9 SVG showcase chart output.
 
 import env
 import args
 import str
+import time
+import "hlgpu/device"
 import math_ops
 import rng
 import tensor
@@ -10,8 +14,11 @@ import config
 import transformer
 import channel
 import nnt
+import looped
 import optim
 import tasks
+import gpu_train
+import showcase
 
 def parse_usize_opt(p: ArgParser, key: String, fallback: Usize) -> Usize
   raw = p.get_opt(key)
@@ -76,6 +83,31 @@ def parse_f64_decimal(s: String, fallback: F64) -> F64
   res
 end
 
+def parse_usize_list(raw: String) -> Array[Usize]
+  out = Array[Usize].new()
+  cur: Usize = 0
+  has_digit = false
+  i: Usize = 0
+  while i < raw.len
+    ch = raw[i]
+    if ch >= '0' and ch <= '9'
+      cur = cur * 10 + (ch - '0').to_usize
+      has_digit = true
+    elsif ch == ',' or ch == ' '
+      if has_digit and cur > 0
+        out.push(cur)
+      end
+      cur = 0
+      has_digit = false
+    end
+    i += 1
+  end
+  if has_digit and cur > 0
+    out.push(cur)
+  end
+  out
+end
+
 def fmt_f64_4(x: F64) -> String
   if is_nan_f64(x)
     return "nan"
@@ -96,11 +128,42 @@ def fmt_f64_4(x: F64) -> String
   "#{sign}#{whole}.#{f0}#{f1}#{f2}#{f3}"
 end
 
+def fmt_f64_2(x: F64) -> String
+  if is_nan_f64(x)
+    return "nan"
+  end
+  v = x
+  sign = ""
+  if v < 0.0
+    sign = "-"
+    v = 0.0 - v
+  end
+  scaled = (v * 100.0 + 0.5).to_i64
+  whole = scaled / 100
+  frac = scaled % 100
+  f0 = (frac / 10) % 10
+  f1 = frac % 10
+  "#{sign}#{whole}.#{f0}#{f1}"
+end
+
 def fmt_pct_1(frac_val: F64) -> String
   scaled = (frac_val * 1000.0 + 0.5).to_i64
   whole = scaled / 10
   tenth = scaled % 10
   "#{whole}.#{tenth}%"
+end
+
+def fmt_signed_pct_1(delta: F64) -> String
+  sign = "+"
+  v = delta
+  if v < 0.0
+    sign = "-"
+    v = 0.0 - v
+  end
+  scaled = (v * 1000.0 + 0.5).to_i64
+  whole = scaled / 10
+  tenth = scaled % 10
+  "#{sign}#{whole}.#{tenth}pp"
 end
 
 def parse_task(name: String) -> TaskKind?
@@ -169,37 +232,73 @@ def channel_name(c: ChannelKind) -> String
   end
 end
 
+# Warmup + cosine LR schedule down to 10% of base_lr.
+def scheduled_lr(base_lr: F64, step: Usize, total_steps: Usize, warmup_steps: Usize, use_cosine: Bool) -> F64
+  if warmup_steps > 0 and step <= warmup_steps
+    return base_lr * (step.to_f64 / warmup_steps.to_f64)
+  end
+  if !use_cosine or total_steps <= warmup_steps
+    return base_lr
+  end
+  progress = (step - warmup_steps).to_f64 / (total_steps - warmup_steps).to_f64
+  if progress < 0.0
+    progress = 0.0
+  elsif progress > 1.0
+    progress = 1.0
+  end
+  min_lr = base_lr * 0.1
+  min_lr + 0.5 * (base_lr - min_lr) * (1.0 + cos_f64(pi() * progress))
+end
+
 def print_usage() -> Void
-  puts("hlnnt - Neural Network of Transformers in H")
+  puts("hlnnt - Neural Network of Transformers & Looped Transformer in H")
   puts("")
   puts("Usage:")
   puts("  hlnnt info [options]")
+  puts("  hlnnt gpu")
   puts("  hlnnt train [options]")
+  puts("  hlnnt compare [options]")
   puts("")
   puts("Options:")
   puts("  --task <sorting|addition|reversal|parity>  Task preset (default: sorting)")
-  puts("  --layers <N>           Grid layers L (default: 8)")
-  puts("  --width <N>            Grid width W (default: 8, or 2 for parity)")
-  puts("  --dim <N>              Cell width d (default: 16)")
-  puts("  --heads <N>            Attention heads (default: 4 if d%8==0 else 2)")
-  puts("  --rank <N>             Rank-r correction on same/adjacent edges (default: 1)")
+  puts("  --model <nnt|looped>   Architecture for info/train (default: nnt)")
+  puts("  --device <auto|gpu|cpu> Compute backend (default: auto)")
+  puts("  --gpu-index <N>        Vulkan GPU index (default: -1 auto discrete)")
+  puts("  --layers <N>           NNT grid layers L (default: 8)")
+  puts("  --width <N>            NNT grid width W (default: 8, or 2 for parity)")
+  puts("  --dim <N>              NNT cell width d (default: 16)")
+  puts("  --heads <N>            NNT attention heads (default: 4 if d%8==0 else 2)")
+  puts("  --rank <N>             NNT rank-r correction on same/adjacent edges (default: 1)")
   puts("  --passes <N>           Max passes P (default: 12, or 8 for parity)")
   puts("  --min-passes <N>       Min training passes (default: 9, or max if --passes set)")
+  puts("  --eval-passes <N>      Passes during evaluation (default: max-passes)")
   puts("  --sharing <mode>       shared | separate | per_layer")
   puts("  --channel <mode>       subspace | none")
-  puts("  --steps <N>            Optimizer steps (default: 20)")
-  puts("  --batch <N>            Episodes per step (default: 4)")
-  puts("  --lr <F>               AdamW learning rate (default: 0.001)")
-  puts("  --wd <F>               AdamW weight decay (default: 0.0001)")
+  puts("  --lt-preset <mode>     Looped baseline: lt12 | ls18 | lt12-small | matched | wide (default: lt12)")
+  puts("  --lt-layers <N>        Override Looped Transformer stacked layers per loop")
+  puts("  --lt-dim <N>           Override Looped Transformer hidden dimension")
+  puts("  --lt-heads <N>         Override Looped Transformer attention heads")
+  puts("  --lt-unit-rms          Enable unit-RMS rescaling per loop in Looped Transformer")
+  puts("  --steps <N>            Optimizer steps (default: 20 train / 2000 compare)")
+  puts("  --batch <N>            Episodes per step (default: 4 CPU / 64 GPU)")
+  puts("  --lr <F>               AdamW learning rate (default: 0.001, paper Appendix A)")
+  puts("  --wd <F>               AdamW weight decay (default: 0.0001, paper Appendix A)")
+  puts("  --dropout <F>          Per-cell dropout rate on GPU (default: 0.1, paper Appendix A)")
+  puts("  --warmup <N>           Linear LR warmup steps (default: 0, paper Appendix A)")
+  puts("  --cosine               Enable cosine LR decay to 10% (off by default per Appendix A)")
+  puts("  --dev-every <N>        Best-dev checkpoint eval interval in compare (default: steps/10)")
   puts("  --train-min <N>        Min training length (default: 4)")
-  puts("  --train-max <N>        Max training length (default: 8)")
-  puts("  --eval-len <N>         Held-out test length (default: 12)")
-  puts("  --eval-episodes <N>    Number of test episodes (default: 16)")
+  puts("  --train-max <N>        Max training length (default: 16 in compare / 8 in train)")
+  puts("  --eval-len <N>         Held-out test length for train (default: 20)")
+  puts("  --eval-lens <A,B,...>  Length sweep for compare (task-specific paper defaults)")
+  puts("  --eval-episodes <N>    Test episodes per length (default: 16 train / 256 compare)")
+  puts("  --svg <path>           Write 16:9 dark-mode SVG chart (compare)")
+  puts("  --csv <path>           Write CSV table of sweep results (compare)")
   puts("  --seed <N>             PRNG seed (default: 42)")
   puts("  --help                 Show this help")
 end
 
-def build_config_from_args(p: ArgParser, task: TaskKind) -> NntConfig
+def build_nnt_config_from_args(p: ArgParser, task: TaskKind) -> NntConfig
   cfg = nnt_config_paper_sorting()
   match task
   when TaskKind.sorting
@@ -249,33 +348,102 @@ def build_config_from_args(p: ArgParser, task: TaskKind) -> NntConfig
   cfg
 end
 
-def print_config_summary(task: TaskKind, cfg: NntConfig, layout: ParamLayout) -> Void
-  puts("task=#{task_name(task)} grid=#{cfg.layers}x#{cfg.width} cells=#{cfg.n_cells()} dim=#{cfg.dim} heads=#{cfg.heads} ffn=#{cfg.ffn_dim} rank=#{cfg.rank}")
+def build_looped_config_from_args(p: ArgParser, nnt_cfg: NntConfig) -> LoopedConfig
+  preset = p.get_opt_or("lt-preset", "lt12")
+  lcfg = looped_config_lt12(nnt_cfg)
+  if preset == "ls18"
+    lcfg = looped_config_ls18(nnt_cfg)
+  elsif preset == "lt12-small"
+    lcfg = looped_config_lt12_small(nnt_cfg)
+  elsif preset == "matched"
+    lcfg = looped_config_matched(nnt_cfg)
+  elsif preset == "wide"
+    lcfg = looped_config_matched(nnt_cfg, 128, 1)
+  end
+
+  if p.get_opt("lt-layers") != nil
+    lcfg.layers = parse_usize_opt(p, "lt-layers", lcfg.layers)
+  end
+  if p.get_opt("lt-dim") != nil
+    lcfg.dim = parse_usize_opt(p, "lt-dim", lcfg.dim)
+    lcfg.ffn_dim = 4 * lcfg.dim
+    lcfg.heads = default_heads(lcfg.dim)
+  end
+  if p.get_opt("lt-heads") != nil
+    lcfg.heads = parse_usize_opt(p, "lt-heads", lcfg.heads)
+  end
+  if p.has_flag("lt-unit-rms")
+    lcfg.unit_rms = true
+  end
+  if preset != "ls18"
+    lcfg.min_passes = nnt_cfg.min_passes
+    lcfg.max_passes = nnt_cfg.max_passes
+  end
+  lcfg
+end
+
+def print_nnt_summary(task: TaskKind, cfg: NntConfig, layout: ParamLayout) -> Void
+  puts("model=nnt task=#{task_name(task)} grid=#{cfg.layers}x#{cfg.width} cells=#{cfg.n_cells()} dim=#{cfg.dim} heads=#{cfg.heads} ffn=#{cfg.ffn_dim} rank=#{cfg.rank}")
   puts("sharing=#{sharing_name(cfg.sharing)} (#{layout.n_blocks} blocks) channel=#{channel_name(cfg.channel)} passes=#{cfg.min_passes}..#{cfg.max_passes} time_stepped=#{cfg.time_stepped}")
   puts("params_allocated=#{layout.total_params} params_active=#{layout.active_param_count(cfg)}")
   puts("  in_proj=#{layout.in_proj_len} blocks=#{layout.n_blocks * layout.block_len} copy=#{layout.copy_len} rank_uv=#{2 * layout.rank_half_len} final_norm=#{layout.final_norm_len} out_proj=#{layout.out_proj_len} mem=#{layout.mem_len}")
 end
 
+def print_looped_summary(task: TaskKind, cfg: LoopedConfig, layout: LoopedParamLayout) -> Void
+  puts("model=looped task=#{task_name(task)} layers=#{cfg.layers} dim=#{cfg.dim} heads=#{cfg.heads} ffn=#{cfg.ffn_dim} passes=#{cfg.min_passes}..#{cfg.max_passes} inject=#{cfg.inject_input} unit_rms=#{cfg.unit_rms}")
+  puts("params_total=#{layout.total_params} (in_proj=#{layout.in_proj_len} blocks=#{layout.n_blocks * layout.block_len} final_norm=#{layout.final_norm_len} out_proj=#{layout.out_proj_len})")
+end
+
+def run_gpu_info() -> I32
+  devs = gpu_enumerate_devices()
+  if devs.len == 0
+    puts("No Vulkan compute devices detected.")
+    return 1
+  end
+  puts("Vulkan compute devices (#{devs.len}):")
+  i: Usize = 0
+  while i < devs.len
+    d = devs[i]
+    vram_mb = d.vram_bytes / (1024 * 1024)
+    puts("  [#{i}] #{d.name} (#{d.device_type_name}, Vulkan #{d.api_major}.#{d.api_minor}.#{d.api_patch}, VRAM=#{vram_mb} MiB, subgroup=#{d.subgroup_size})")
+    i += 1
+  end
+  0
+end
+
 def run_info(p: ArgParser, task: TaskKind) -> I32
-  cfg = build_config_from_args(p, task)
+  cfg = build_nnt_config_from_args(p, task)
   err = cfg.validate()
   if err != nil
     puts("error: #{err}")
     return 1
   end
-  layout = param_layout_build(cfg)
-  print_config_summary(task, cfg, layout)
+  model_kind = p.get_opt_or("model", "nnt")
+  if model_kind == "looped"
+    lcfg = build_looped_config_from_args(p, cfg)
+    lerr = lcfg.validate()
+    if lerr != nil
+      puts("error: #{lerr}")
+      return 1
+    end
+    llayout = looped_param_layout_build(lcfg)
+    print_looped_summary(task, lcfg, llayout)
+  else
+    layout = param_layout_build(cfg)
+    print_nnt_summary(task, cfg, layout)
+  end
   0
 end
 
-def eval_sync(
+def eval_sync_cpu_nnt(
   model: Ptr[NntModel],
   ws: Ptr[NntWorkspace],
   task: TaskKind,
   n_items: Usize,
+  n_passes: Usize,
   n_episodes: Usize,
   seed_val: U64
-) -> Void
+) -> EvalResult
   gen = rng_seed(seed_val)
   seq_len = task_seq_len(task, n_items)
   ep = episode_alloc(seq_len, model.cfg.input_dim, model.cfg.output_dim)
@@ -288,7 +456,7 @@ def eval_sync(
   i: Usize = 0
   while i < n_episodes
     fill_episode(task, &ep, n_items, &gen)
-    nnt_forward(model, ws, ep.x.ptr_at(0), ep.seq_len, model.cfg.max_passes)
+    nnt_forward(model, ws, ep.x.ptr_at(0), ep.seq_len, n_passes)
     loss_sum += compute_bce_loss_and_grad(ws.logits.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ws.d_logits.ptr_at(0), ep.seq_len, model.cfg.output_dim)
     st = eval_episode_bits(ws.logits.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, model.cfg.output_dim)
     correct_bits += st.correct_bits
@@ -305,10 +473,51 @@ def eval_sync(
     bit_acc = correct_bits.to_f64 / total_bits.to_f64
   end
   seq_acc = seq_ok.to_f64 / n_episodes.to_f64
-  puts("eval N=#{n_items} episodes=#{n_episodes} loss=#{fmt_f64_4(mean_loss)} bit_acc=#{fmt_pct_1(bit_acc)} seq_acc=#{fmt_pct_1(seq_acc)}")
+  EvalResult.new(mean_loss, bit_acc, seq_acc, correct_bits, total_bits, seq_ok, n_episodes)
 end
 
-def eval_parity(
+def eval_sync_cpu_looped(
+  model: Ptr[LoopedModel],
+  ws: Ptr[LoopedWorkspace],
+  task: TaskKind,
+  n_items: Usize,
+  n_passes: Usize,
+  n_episodes: Usize,
+  seed_val: U64
+) -> EvalResult
+  gen = rng_seed(seed_val)
+  seq_len = task_seq_len(task, n_items)
+  ep = episode_alloc(seq_len, model.cfg.input_dim, model.cfg.output_dim)
+  defer ep.free()
+
+  loss_sum = 0.0
+  correct_bits: Usize = 0
+  total_bits: Usize = 0
+  seq_ok: Usize = 0
+  i: Usize = 0
+  while i < n_episodes
+    fill_episode(task, &ep, n_items, &gen)
+    looped_forward(model, ws, ep.x.ptr_at(0), ep.seq_len, n_passes)
+    loss_sum += compute_bce_loss_and_grad(ws.logits.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ws.d_logits.ptr_at(0), ep.seq_len, model.cfg.output_dim)
+    st = eval_episode_bits(ws.logits.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, model.cfg.output_dim)
+    correct_bits += st.correct_bits
+    total_bits += st.total_bits
+    if st.all_correct
+      seq_ok += 1
+    end
+    i += 1
+  end
+
+  mean_loss = loss_sum / n_episodes.to_f64
+  bit_acc = 0.0
+  if total_bits > 0
+    bit_acc = correct_bits.to_f64 / total_bits.to_f64
+  end
+  seq_acc = seq_ok.to_f64 / n_episodes.to_f64
+  EvalResult.new(mean_loss, bit_acc, seq_acc, correct_bits, total_bits, seq_ok, n_episodes)
+end
+
+def eval_parity_cpu(
   model: Ptr[NntModel],
   ws: Ptr[NntWorkspace],
   n_bits: Usize,
@@ -344,64 +553,206 @@ def eval_parity(
 end
 
 def run_train(p: ArgParser, task: TaskKind) -> I32
-  cfg = build_config_from_args(p, task)
+  cfg = build_nnt_config_from_args(p, task)
   err = cfg.validate()
   if err != nil
     puts("error: #{err}")
     return 1
   end
 
+  model_kind = p.get_opt_or("model", "nnt")
+  dev_req = p.get_opt_or("device", "auto")
+  gpu_idx = parse_usize_opt(p, "gpu-index", 9999)
+  dev_idx: I32 = -1
+  if gpu_idx < 100
+    dev_idx = gpu_idx.to_i32
+  end
+
+  use_gpu = false
+  gctx_opt: GpuContext? = nil
+  if !cfg.time_stepped and (dev_req == "gpu" or dev_req == "auto")
+    gctx_opt = gpu_context_create(dev_idx)
+    if gctx_opt != nil
+      if dev_req == "auto" and dev_idx < 0 and !gctx_opt.is_hardware_gpu()
+        puts("note: skipping software Vulkan device (#{gctx_opt.device_name()}) in --device auto; using CPU")
+        gctx_opt.destroy()
+        gctx_opt = nil
+      else
+        use_gpu = true
+      end
+    elsif dev_req == "gpu"
+      puts("error: Vulkan GPU requested (--device gpu) but no compute device is available")
+      return 1
+    end
+  end
+
+  default_batch: Usize = 4
+  if use_gpu
+    default_batch = 64
+  end
   steps = parse_usize_opt(p, "steps", 20)
-  batch = max_usize(parse_usize_opt(p, "batch", 4), 1)
-  lr_raw = p.get_opt("lr")
-  lr = 0.001
-  if lr_raw != nil
-    lr = parse_f64_decimal(lr_raw, lr)
-  end
-  wd_raw = p.get_opt("wd")
-  wd = 0.0001
-  if wd_raw != nil
-    wd = parse_f64_decimal(wd_raw, wd)
-  end
+  batch = max_usize(parse_usize_opt(p, "batch", default_batch), 1)
+  lr = parse_f64_decimal(p.get_opt_or("lr", "0.001"), 0.001)
+  wd = parse_f64_decimal(p.get_opt_or("wd", "0.0001"), 0.0001)
+  dropout_f = parse_f64_decimal(p.get_opt_or("dropout", "0.1"), 0.1).to_f32
+  warmup = parse_usize_opt(p, "warmup", 0)
+  use_cosine = p.has_flag("cosine")
+
   train_min = parse_usize_opt(p, "train-min", 4)
   train_max = parse_usize_opt(p, "train-max", 8)
   if train_max < train_min
     train_max = train_min
   end
-  eval_len = parse_usize_opt(p, "eval-len", 12)
+  eval_len = parse_usize_opt(p, "eval-len", 20)
+  eval_passes = parse_usize_opt(p, "eval-passes", cfg.max_passes)
   eval_eps = max_usize(parse_usize_opt(p, "eval-episodes", 16), 1)
   seed_val = parse_u64_opt(p, "seed", 42)
 
-  model = nnt_model_init(cfg, seed_val)
-  defer model.free()
-  print_config_summary(task, cfg, model.layout)
+  if use_gpu and gctx_opt != nil
+    gctx = gctx_opt
+    defer gctx.destroy()
+    puts("device=gpu (#{gctx.device_name()})")
+    train_seq = task_seq_len(task, train_max)
+    eval_seq = task_seq_len(task, eval_len)
+    if train_seq > eval_seq
+      eval_seq = train_seq
+    end
 
-  opt = adamw_init(model.layout.total_params, lr, 0.9, 0.999, 0.00000001, wd, 50.0)
-  defer opt.free()
+    tr_opt: GpuTrainer? = nil
+    min_p = cfg.min_passes
+    max_p = cfg.max_passes
+    if model_kind == "looped"
+      lcfg = build_looped_config_from_args(p, cfg)
+      lerr = lcfg.validate()
+      if lerr != nil
+        puts("error: #{lerr}")
+        return 1
+      end
+      min_p = lcfg.min_passes
+      max_p = lcfg.max_passes
+      lmodel = looped_model_init(lcfg, seed_val)
+      defer lmodel.free()
+      print_looped_summary(task, lcfg, lmodel.layout)
+      tr_opt = gpu_trainer_for_looped(gctx, &lmodel, batch, train_seq, eval_seq, max_p, lr, wd, 50.0, dropout_f, (seed_val ^ 0x517CC1B7).to_u32)
+    else
+      model = nnt_model_init(cfg, seed_val)
+      defer model.free()
+      print_nnt_summary(task, cfg, model.layout)
+      tr_opt = gpu_trainer_for_nnt(gctx, &model, batch, train_seq, eval_seq, max_p, lr, wd, 50.0, dropout_f, (seed_val ^ 0x517CC1B7).to_u32)
+    end
 
+    if tr_opt == nil
+      puts("error: failed to allocate GPU trainer buffers")
+      return 1
+    end
+    tr = tr_opt
+    defer tr.destroy()
+
+    data_gen = rng_seed(seed_val ^ 0xA5A55A5A12345678.to_u64)
+    log_every = max_usize(steps / 5, 1)
+    t0 = time.monotonic_ms()
+
+    s: Usize = 1
+    while s <= steps
+      tr.lr = scheduled_lr(lr, s, steps, warmup, use_cosine)
+      n_items = data_gen.uniform_usize(train_min, train_max)
+      n_passes = data_gen.uniform_usize(min_p, max_p)
+      res = tr.train_step(task, n_items, n_passes, batch, &data_gen)
+      if s == 1 or s == steps or (s % log_every) == 0
+        puts("step=#{s}/#{steps} N=#{n_items} P=#{n_passes} loss=#{fmt_f64_4(res.loss)} grad_norm=#{fmt_f64_4(res.grad_norm)} lr=#{fmt_f64_4(tr.lr)}")
+      end
+      s += 1
+    end
+    elapsed_ms = time.monotonic_ms() - t0
+    elapsed_s = elapsed_ms.to_f64 / 1000.0
+    ms_per_step = elapsed_ms.to_f64 / max_usize(steps, 1).to_f64
+    puts("train_time=#{fmt_f64_2(elapsed_s)}s (#{fmt_f64_2(ms_per_step)} ms/step, batch=#{batch})")
+
+    ev_id = tr.eval_task(task, train_max, eval_passes, eval_eps, seed_val + 1001)
+    puts("eval N=#{train_max} P=#{eval_passes} episodes=#{eval_eps} loss=#{fmt_f64_4(ev_id.loss)} bit_acc=#{fmt_pct_1(ev_id.bit_acc)} seq_acc=#{fmt_pct_1(ev_id.seq_acc)}")
+    if eval_len != train_max
+      ev_ood = tr.eval_task(task, eval_len, eval_passes, eval_eps, seed_val + 2002)
+      puts("eval N=#{eval_len} P=#{eval_passes} episodes=#{eval_eps} loss=#{fmt_f64_4(ev_ood.loss)} bit_acc=#{fmt_pct_1(ev_ood.bit_acc)} seq_acc=#{fmt_pct_1(ev_ood.seq_acc)}")
+    end
+    return 0
+  end
+
+  # CPU training path
+  puts("device=cpu")
   max_n = eval_len
   if train_max > max_n
     max_n = train_max
   end
   max_seq = task_seq_len(task, max_n)
+  data_gen = rng_seed(seed_val ^ 0xA5A55A5A12345678.to_u64)
+  log_every = max_usize(steps / 5, 1)
+
+  if model_kind == "looped"
+    lcfg = build_looped_config_from_args(p, cfg)
+    lerr = lcfg.validate()
+    if lerr != nil
+      puts("error: #{lerr}")
+      return 1
+    end
+    lmodel = looped_model_init(lcfg, seed_val)
+    defer lmodel.free()
+    print_looped_summary(task, lcfg, lmodel.layout)
+    opt = adamw_init(lmodel.layout.total_params, lr, 0.9, 0.999, 0.00000001, wd, 50.0)
+    defer opt.free()
+    ws = looped_workspace_alloc(lcfg, max_seq, max_usize(lcfg.max_passes, eval_passes))
+    defer ws.free()
+    ep = episode_alloc(max_seq, lcfg.input_dim, lcfg.output_dim)
+    defer ep.free()
+
+    s: Usize = 1
+    while s <= steps
+      opt.lr = scheduled_lr(lr, s, steps, warmup, use_cosine)
+      lmodel.zero_grad()
+      loss_sum = 0.0
+      b: Usize = 0
+      while b < batch
+        n_items = data_gen.uniform_usize(train_min, train_max)
+        n_passes = data_gen.uniform_usize(lcfg.min_passes, lcfg.max_passes)
+        fill_episode(task, &ep, n_items, &data_gen)
+        loss_sum += looped_fwd_bwd_bce(&lmodel, &ws, ep.x.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, n_passes)
+        b += 1
+      end
+      scale_grads(lmodel.grads.ptr_at(0), lmodel.layout.total_params, (1.0 / batch.to_f64).to_f32)
+      gnorm = opt.step(lmodel.params.ptr_at(0), lmodel.grads.ptr_at(0))
+      if s == 1 or s == steps or (s % log_every) == 0
+        puts("step=#{s}/#{steps} loss=#{fmt_f64_4(loss_sum / batch.to_f64)} grad_norm=#{fmt_f64_4(gnorm)}")
+      end
+      s += 1
+    end
+    ev_id = eval_sync_cpu_looped(&lmodel, &ws, task, train_max, eval_passes, eval_eps, seed_val + 1001)
+    puts("eval N=#{train_max} episodes=#{eval_eps} loss=#{fmt_f64_4(ev_id.loss)} bit_acc=#{fmt_pct_1(ev_id.bit_acc)} seq_acc=#{fmt_pct_1(ev_id.seq_acc)}")
+    if eval_len != train_max
+      ev_ood = eval_sync_cpu_looped(&lmodel, &ws, task, eval_len, eval_passes, eval_eps, seed_val + 2002)
+      puts("eval N=#{eval_len} episodes=#{eval_eps} loss=#{fmt_f64_4(ev_ood.loss)} bit_acc=#{fmt_pct_1(ev_ood.bit_acc)} seq_acc=#{fmt_pct_1(ev_ood.seq_acc)}")
+    end
+    return 0
+  end
+
+  model = nnt_model_init(cfg, seed_val)
+  defer model.free()
+  print_nnt_summary(task, cfg, model.layout)
+  opt = adamw_init(model.layout.total_params, lr, 0.9, 0.999, 0.00000001, wd, 50.0)
+  defer opt.free()
+
   ws_seq = max_seq
   ws_steps: Usize = 1
   if cfg.time_stepped
     ws_seq = 2
     ws_steps = max_seq
   end
-
-  ws = nnt_workspace_alloc(cfg, ws_seq, cfg.max_passes, ws_steps)
+  ws = nnt_workspace_alloc(cfg, ws_seq, max_usize(cfg.max_passes, eval_passes), ws_steps)
   defer ws.free()
-
   ep = episode_alloc(max_seq, cfg.input_dim, cfg.output_dim)
   defer ep.free()
 
-  data_gen = rng_seed(seed_val ^ 0xA5A55A5A12345678.to_u64)
-  log_every = max_usize(steps / 5, 1)
-
   s: Usize = 1
   while s <= steps
+    opt.lr = scheduled_lr(lr, s, steps, warmup, use_cosine)
     model.zero_grad()
     loss_sum = 0.0
     b: Usize = 0
@@ -419,21 +770,378 @@ def run_train(p: ArgParser, task: TaskKind) -> I32
     scale_grads(model.grads.ptr_at(0), model.layout.total_params, (1.0 / batch.to_f64).to_f32)
     gnorm = opt.step(model.params.ptr_at(0), model.grads.ptr_at(0))
     if s == 1 or s == steps or (s % log_every) == 0
-      mean_loss = loss_sum / batch.to_f64
-      puts("step=#{s}/#{steps} loss=#{fmt_f64_4(mean_loss)} grad_norm=#{fmt_f64_4(gnorm)}")
+      puts("step=#{s}/#{steps} loss=#{fmt_f64_4(loss_sum / batch.to_f64)} grad_norm=#{fmt_f64_4(gnorm)}")
     end
     s += 1
   end
 
   if cfg.time_stepped
-    eval_parity(&model, &ws, train_max, eval_eps, seed_val + 1001)
+    eval_parity_cpu(&model, &ws, train_max, eval_eps, seed_val + 1001)
     if eval_len != train_max
-      eval_parity(&model, &ws, eval_len, eval_eps, seed_val + 2002)
+      eval_parity_cpu(&model, &ws, eval_len, eval_eps, seed_val + 2002)
     end
   else
-    eval_sync(&model, &ws, task, train_max, eval_eps, seed_val + 1001)
+    ev_id = eval_sync_cpu_nnt(&model, &ws, task, train_max, eval_passes, eval_eps, seed_val + 1001)
+    puts("eval N=#{train_max} episodes=#{eval_eps} loss=#{fmt_f64_4(ev_id.loss)} bit_acc=#{fmt_pct_1(ev_id.bit_acc)} seq_acc=#{fmt_pct_1(ev_id.seq_acc)}")
     if eval_len != train_max
-      eval_sync(&model, &ws, task, eval_len, eval_eps, seed_val + 2002)
+      ev_ood = eval_sync_cpu_nnt(&model, &ws, task, eval_len, eval_passes, eval_eps, seed_val + 2002)
+      puts("eval N=#{eval_len} episodes=#{eval_eps} loss=#{fmt_f64_4(ev_ood.loss)} bit_acc=#{fmt_pct_1(ev_ood.bit_acc)} seq_acc=#{fmt_pct_1(ev_ood.seq_acc)}")
+    end
+  end
+  0
+end
+
+# Head-to-head length-generalisation benchmark: NNT vs Looped Transformer.
+def run_compare(p: ArgParser, task: TaskKind) -> I32
+  if task == TaskKind.parity
+    puts("error: compare currently targets synchronous sequence tasks (sorting, addition, reversal)")
+    return 1
+  end
+  nnt_cfg = build_nnt_config_from_args(p, task)
+  nerr = nnt_cfg.validate()
+  if nerr != nil
+    puts("error: #{nerr}")
+    return 1
+  end
+  lt_cfg = build_looped_config_from_args(p, nnt_cfg)
+  lerr = lt_cfg.validate()
+  if lerr != nil
+    puts("error: #{lerr}")
+    return 1
+  end
+
+  dev_req = p.get_opt_or("device", "auto")
+  gpu_idx = parse_usize_opt(p, "gpu-index", 9999)
+  dev_idx: I32 = -1
+  if gpu_idx < 100
+    dev_idx = gpu_idx.to_i32
+  end
+
+  use_gpu = false
+  gctx_opt: GpuContext? = nil
+  if dev_req == "gpu" or dev_req == "auto"
+    gctx_opt = gpu_context_create(dev_idx)
+    if gctx_opt != nil
+      if dev_req == "auto" and dev_idx < 0 and !gctx_opt.is_hardware_gpu()
+        puts("note: skipping software Vulkan device (#{gctx_opt.device_name()}) in --device auto; using CPU")
+        gctx_opt.destroy()
+        gctx_opt = nil
+      else
+        use_gpu = true
+      end
+    elsif dev_req == "gpu"
+      puts("error: Vulkan GPU requested (--device gpu) but no compute device is available")
+      return 1
+    end
+  end
+
+  steps = parse_usize_opt(p, "steps", 2000)
+  default_batch: Usize = 8
+  if use_gpu
+    default_batch = 64
+  end
+  batch = max_usize(parse_usize_opt(p, "batch", default_batch), 1)
+  lr = parse_f64_decimal(p.get_opt_or("lr", "0.001"), 0.001)
+  wd = parse_f64_decimal(p.get_opt_or("wd", "0.0001"), 0.0001)
+  dropout_f64 = parse_f64_decimal(p.get_opt_or("dropout", "0.1"), 0.1)
+  dropout_f = dropout_f64.to_f32
+  warmup = parse_usize_opt(p, "warmup", 0)
+  use_cosine = p.has_flag("cosine")
+  dev_every = parse_usize_opt(p, "dev-every", max_usize(steps / 10, 1))
+
+  train_min = parse_usize_opt(p, "train-min", 4)
+  train_max = parse_usize_opt(p, "train-max", 16)
+  if train_max < train_min
+    train_max = train_min
+  end
+  nnt_eval_p = parse_usize_opt(p, "eval-passes", nnt_cfg.max_passes)
+  lt_eval_p = lt_cfg.max_passes
+  if p.get_opt("eval-passes") != nil
+    lt_eval_p = nnt_eval_p
+  end
+  eval_eps = max_usize(parse_usize_opt(p, "eval-episodes", 256), 1)
+  seed_val = parse_u64_opt(p, "seed", 42)
+
+  default_lens = "4,8,12,16,20,24,30,40"
+  main_test_len: Usize = 20
+  if task == TaskKind.sorting
+    default_lens = "4,8,12,16,20,30,40,50"
+    main_test_len = 50
+  end
+  lens_raw = p.get_opt_or("eval-lens", default_lens)
+  eval_lens = parse_usize_list(lens_raw)
+  if eval_lens.len == 0
+    eval_lens.push(train_max)
+    eval_lens.push(main_test_len)
+  end
+
+  max_eval_n = train_max
+  i: Usize = 0
+  while i < eval_lens.len
+    if eval_lens[i] > max_eval_n
+      max_eval_n = eval_lens[i]
+    end
+    i += 1
+  end
+
+  nnt_model = nnt_model_init(nnt_cfg, seed_val)
+  lt_model = looped_model_init(lt_cfg, seed_val)
+  defer nnt_model.free()
+  defer lt_model.free()
+
+  nnt_active_params = nnt_model.layout.active_param_count(nnt_cfg)
+  lt_total_params = lt_model.layout.total_params
+
+  puts("=== hlnnt Length Generalization Benchmark (Hamdi & Sasano, 2026 protocol) ===")
+  dev_name = "CPU"
+  if use_gpu and gctx_opt != nil
+    dev_name = gctx_opt.device_name()
+  end
+  puts("device=#{dev_name} task=#{task_name(task)} steps=#{steps} batch=#{batch} lr=#{fmt_f64_4(lr)} wd=#{fmt_f64_4(wd)} dropout=#{fmt_f64_2(dropout_f64)} train_N=#{train_min}..#{train_max}")
+  print_nnt_summary(task, nnt_cfg, nnt_model.layout)
+  print_looped_summary(task, lt_cfg, lt_model.layout)
+  puts("")
+
+  pts = Array[SweepPoint].new()
+  nnt_sec = 0.0
+  lt_sec = 0.0
+  log_every = max_usize(steps / 10, 1)
+
+  if use_gpu and gctx_opt != nil
+    gctx = gctx_opt
+    defer gctx.destroy()
+    train_seq = task_seq_len(task, train_max)
+    eval_seq = task_seq_len(task, max_eval_n)
+
+    # 1. Train & evaluate NNT on GPU with best-development checkpoint selection
+    puts("[1/2] Training NNT on GPU (P=#{nnt_cfg.min_passes}..#{nnt_cfg.max_passes}, eval P=#{nnt_eval_p})...")
+    nnt_tr_opt = gpu_trainer_for_nnt(gctx, &nnt_model, batch, train_seq, eval_seq, nnt_cfg.max_passes, lr, wd, 50.0, dropout_f, (seed_val ^ 0x517CC1B7).to_u32)
+    if nnt_tr_opt == nil
+      puts("error: failed to create GPU trainer for NNT")
+      return 1
+    end
+    nnt_tr = nnt_tr_opt
+
+    nnt_best_params = buf_f32_alloc(nnt_model.layout.total_params)
+    defer nnt_best_params.free()
+    _ = nnt_tr.download_params(nnt_best_params.data)
+    nnt_best_dev_loss = 1000000000.0
+    nnt_best_dev_acc = -1.0
+    nnt_best_step: Usize = 0
+
+    gen_nnt = rng_seed(seed_val ^ 0xA5A55A5A12345678.to_u64)
+    t0 = time.monotonic_ms()
+    s: Usize = 1
+    while s <= steps
+      nnt_tr.lr = scheduled_lr(lr, s, steps, warmup, use_cosine)
+      n_items = gen_nnt.uniform_usize(train_min, train_max)
+      n_passes = gen_nnt.uniform_usize(nnt_cfg.min_passes, nnt_cfg.max_passes)
+      res = nnt_tr.train_step(task, n_items, n_passes, batch, &gen_nnt)
+      if s == 1 or s == steps or (s % log_every) == 0
+        puts("  [NNT] step=#{s}/#{steps} loss=#{fmt_f64_4(res.loss)} grad_norm=#{fmt_f64_4(res.grad_norm)}")
+      end
+      if s == steps or (s % dev_every) == 0
+        dev_ev = nnt_tr.eval_task(task, train_max, nnt_eval_p, 64, seed_val + 9001)
+        if dev_ev.loss < nnt_best_dev_loss or (dev_ev.loss == nnt_best_dev_loss and dev_ev.bit_acc > nnt_best_dev_acc)
+          nnt_best_dev_loss = dev_ev.loss
+          nnt_best_dev_acc = dev_ev.bit_acc
+          nnt_best_step = s
+          _ = nnt_tr.download_params(nnt_best_params.data)
+        end
+        puts("  [NNT dev N=#{train_max}] step=#{s} loss=#{fmt_f64_4(dev_ev.loss)} bit_acc=#{fmt_pct_1(dev_ev.bit_acc)} seq_acc=#{fmt_pct_1(dev_ev.seq_acc)} (best@#{nnt_best_step}: #{fmt_f64_4(nnt_best_dev_loss)})")
+      end
+      s += 1
+    end
+    nnt_ms = time.monotonic_ms() - t0
+    nnt_sec = nnt_ms.to_f64 / 1000.0
+    puts("  [NNT] done in #{fmt_f64_2(nnt_sec)}s (#{fmt_f64_2(nnt_ms.to_f64 / steps.to_f64)} ms/step); restoring best-dev ckpt @step=#{nnt_best_step}")
+    _ = nnt_tr.upload_params(nnt_best_params.data)
+
+    nnt_evals = Array[EvalResult].new()
+    i = 0
+    while i < eval_lens.len
+      n_ev = eval_lens[i]
+      nnt_evals.push(nnt_tr.eval_task(task, n_ev, nnt_eval_p, eval_eps, seed_val + 10000 + n_ev.to_u64 * 17))
+      i += 1
+    end
+    nnt_tr.destroy()
+
+    # 2. Train & evaluate Looped Transformer on GPU using the EXACT SAME data seed stream!
+    puts("")
+    puts("[2/2] Training Looped Transformer on GPU (P=#{lt_cfg.min_passes}..#{lt_cfg.max_passes}, eval P=#{lt_eval_p})...")
+    lt_tr_opt = gpu_trainer_for_looped(gctx, &lt_model, batch, train_seq, eval_seq, lt_cfg.max_passes, lr, wd, 50.0, dropout_f, (seed_val ^ 0x517CC1B7).to_u32)
+    if lt_tr_opt == nil
+      puts("error: failed to create GPU trainer for Looped Transformer")
+      return 1
+    end
+    lt_tr = lt_tr_opt
+
+    lt_best_params = buf_f32_alloc(lt_model.layout.total_params)
+    defer lt_best_params.free()
+    _ = lt_tr.download_params(lt_best_params.data)
+    lt_best_dev_loss = 1000000000.0
+    lt_best_dev_acc = -1.0
+    lt_best_step: Usize = 0
+
+    gen_lt = rng_seed(seed_val ^ 0xA5A55A5A12345678.to_u64)
+    t1 = time.monotonic_ms()
+    s = 1
+    while s <= steps
+      lt_tr.lr = scheduled_lr(lr, s, steps, warmup, use_cosine)
+      n_items = gen_lt.uniform_usize(train_min, train_max)
+      n_passes = gen_lt.uniform_usize(lt_cfg.min_passes, lt_cfg.max_passes)
+      res = lt_tr.train_step(task, n_items, n_passes, batch, &gen_lt)
+      if s == 1 or s == steps or (s % log_every) == 0
+        puts("  [LT ] step=#{s}/#{steps} loss=#{fmt_f64_4(res.loss)} grad_norm=#{fmt_f64_4(res.grad_norm)}")
+      end
+      if s == steps or (s % dev_every) == 0
+        dev_ev = lt_tr.eval_task(task, train_max, lt_eval_p, 64, seed_val + 9001)
+        if dev_ev.loss < lt_best_dev_loss or (dev_ev.loss == lt_best_dev_loss and dev_ev.bit_acc > lt_best_dev_acc)
+          lt_best_dev_loss = dev_ev.loss
+          lt_best_dev_acc = dev_ev.bit_acc
+          lt_best_step = s
+          _ = lt_tr.download_params(lt_best_params.data)
+        end
+        puts("  [LT  dev N=#{train_max}] step=#{s} loss=#{fmt_f64_4(dev_ev.loss)} bit_acc=#{fmt_pct_1(dev_ev.bit_acc)} seq_acc=#{fmt_pct_1(dev_ev.seq_acc)} (best@#{lt_best_step}: #{fmt_f64_4(lt_best_dev_loss)})")
+      end
+      s += 1
+    end
+    lt_ms = time.monotonic_ms() - t1
+    lt_sec = lt_ms.to_f64 / 1000.0
+    puts("  [LT ] done in #{fmt_f64_2(lt_sec)}s (#{fmt_f64_2(lt_ms.to_f64 / steps.to_f64)} ms/step); restoring best-dev ckpt @step=#{lt_best_step}")
+    _ = lt_tr.upload_params(lt_best_params.data)
+
+    i = 0
+    while i < eval_lens.len
+      n_ev = eval_lens[i]
+      lt_ev = lt_tr.eval_task(task, n_ev, lt_eval_p, eval_eps, seed_val + 10000 + n_ev.to_u64 * 17)
+      ne = nnt_evals[i]
+      pts.push(SweepPoint.new(n_ev, ne.bit_acc, ne.seq_acc, ne.loss, lt_ev.bit_acc, lt_ev.seq_acc, lt_ev.loss))
+      i += 1
+    end
+    lt_tr.destroy()
+  else
+    # CPU fallback compare
+    max_seq = task_seq_len(task, max_eval_n)
+    max_p = max_usize(max_usize(nnt_cfg.max_passes, nnt_eval_p), max_usize(lt_cfg.max_passes, lt_eval_p))
+    nnt_ws = nnt_workspace_alloc(nnt_cfg, max_seq, max_p, 1)
+    lt_ws = looped_workspace_alloc(lt_cfg, max_seq, max_p)
+    ep = episode_alloc(max_seq, nnt_cfg.input_dim, nnt_cfg.output_dim)
+    nnt_opt = adamw_init(nnt_model.layout.total_params, lr, 0.9, 0.999, 0.00000001, wd, 50.0)
+    lt_opt = adamw_init(lt_model.layout.total_params, lr, 0.9, 0.999, 0.00000001, wd, 50.0)
+    defer nnt_ws.free()
+    defer lt_ws.free()
+    defer ep.free()
+    defer nnt_opt.free()
+    defer lt_opt.free()
+
+    puts("[1/2] Training NNT on CPU...")
+    gen_nnt = rng_seed(seed_val ^ 0xA5A55A5A12345678.to_u64)
+    t0 = time.monotonic_ms()
+    s: Usize = 1
+    while s <= steps
+      nnt_opt.lr = scheduled_lr(lr, s, steps, warmup, use_cosine)
+      nnt_model.zero_grad()
+      n_items = gen_nnt.uniform_usize(train_min, train_max)
+      n_passes = gen_nnt.uniform_usize(nnt_cfg.min_passes, nnt_cfg.max_passes)
+      loss_sum = 0.0
+      b: Usize = 0
+      while b < batch
+        fill_episode(task, &ep, n_items, &gen_nnt)
+        loss_sum += nnt_fwd_bwd_bce(&nnt_model, &nnt_ws, ep.x.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, n_passes)
+        b += 1
+      end
+      scale_grads(nnt_model.grads.ptr_at(0), nnt_model.layout.total_params, (1.0 / batch.to_f64).to_f32)
+      gn = nnt_opt.step(nnt_model.params.ptr_at(0), nnt_model.grads.ptr_at(0))
+      if s == 1 or s == steps or (s % log_every) == 0
+        puts("  [NNT] step=#{s}/#{steps} loss=#{fmt_f64_4(loss_sum / batch.to_f64)} grad_norm=#{fmt_f64_4(gn)}")
+      end
+      s += 1
+    end
+    nnt_sec = (time.monotonic_ms() - t0).to_f64 / 1000.0
+
+    puts("[2/2] Training Looped Transformer on CPU...")
+    gen_lt = rng_seed(seed_val ^ 0xA5A55A5A12345678.to_u64)
+    t1 = time.monotonic_ms()
+    s = 1
+    while s <= steps
+      lt_opt.lr = scheduled_lr(lr, s, steps, warmup, use_cosine)
+      lt_model.zero_grad()
+      n_items = gen_lt.uniform_usize(train_min, train_max)
+      n_passes = gen_lt.uniform_usize(lt_cfg.min_passes, lt_cfg.max_passes)
+      loss_sum = 0.0
+      b: Usize = 0
+      while b < batch
+        fill_episode(task, &ep, n_items, &gen_lt)
+        loss_sum += looped_fwd_bwd_bce(&lt_model, &lt_ws, ep.x.ptr_at(0), ep.targets.ptr_at(0), ep.mask.ptr, ep.seq_len, n_passes)
+        b += 1
+      end
+      scale_grads(lt_model.grads.ptr_at(0), lt_model.layout.total_params, (1.0 / batch.to_f64).to_f32)
+      gn = lt_opt.step(lt_model.params.ptr_at(0), lt_model.grads.ptr_at(0))
+      if s == 1 or s == steps or (s % log_every) == 0
+        puts("  [LT ] step=#{s}/#{steps} loss=#{fmt_f64_4(loss_sum / batch.to_f64)} grad_norm=#{fmt_f64_4(gn)}")
+      end
+      s += 1
+    end
+    lt_sec = (time.monotonic_ms() - t1).to_f64 / 1000.0
+
+    i = 0
+    while i < eval_lens.len
+      n_ev = eval_lens[i]
+      ne = eval_sync_cpu_nnt(&nnt_model, &nnt_ws, task, n_ev, nnt_eval_p, eval_eps, seed_val + 10000 + n_ev.to_u64 * 17)
+      le = eval_sync_cpu_looped(&lt_model, &lt_ws, task, n_ev, lt_eval_p, eval_eps, seed_val + 10000 + n_ev.to_u64 * 17)
+      pts.push(SweepPoint.new(n_ev, ne.bit_acc, ne.seq_acc, ne.loss, le.bit_acc, le.seq_acc, le.loss))
+      i += 1
+    end
+  end
+
+  puts("")
+  puts("=== Length Generalization Results (#{task_name(task)}, #{eval_eps} episodes/length, NNT P=#{nnt_eval_p}, LT P=#{lt_eval_p}) ===")
+  puts("  Length | Zone |  NNT Bit  |   LT Bit  | Bit Delta |  NNT Seq  |   LT Seq  | Seq Delta")
+  puts("  -------+------+-----------+-----------+-----------+-----------+-----------+----------")
+  i = 0
+  while i < pts.len
+    pt = pts[i]
+    zone = "OOD "
+    if pt.length >= train_min and pt.length <= train_max
+      zone = "ID  "
+    end
+    db = fmt_signed_pct_1(pt.nnt_bit_acc - pt.lt_bit_acc)
+    ds = fmt_signed_pct_1(pt.nnt_seq_acc - pt.lt_seq_acc)
+    puts("  N=#{pt.length}\t | #{zone} | #{fmt_pct_1(pt.nnt_bit_acc)}\t  | #{fmt_pct_1(pt.lt_bit_acc)}\t  | #{db}\t  | #{fmt_pct_1(pt.nnt_seq_acc)}\t  | #{fmt_pct_1(pt.lt_seq_acc)}\t  | #{ds}")
+    i += 1
+  end
+
+  nnt_lbl = "#{nnt_cfg.layers}x#{nnt_cfg.width} d=#{nnt_cfg.dim} #{sharing_name(nnt_cfg.sharing)}"
+  lt_lbl = "LT-#{lt_cfg.layers} d=#{lt_cfg.dim}"
+  if p.get_opt_or("lt-preset", "lt12") == "ls18"
+    lt_lbl = "LS-18 (12x d=#{lt_cfg.dim})"
+  end
+  meta = CompareMeta.new(
+    task_name(task), dev_name, nnt_lbl, lt_lbl,
+    nnt_active_params, lt_total_params,
+    steps, batch, train_min, train_max,
+    nnt_cfg.min_passes, nnt_cfg.max_passes,
+    lt_cfg.min_passes, lt_cfg.max_passes,
+    main_test_len, dropout_f64,
+    eval_eps, nnt_sec, lt_sec
+  )
+
+  csv_path = p.get_opt("csv")
+  if csv_path != nil
+    if write_compare_csv(csv_path, meta, pts.as_slice)
+      puts("wrote CSV: #{csv_path}")
+    else
+      puts("warning: failed to write CSV to #{csv_path}")
+    end
+  end
+
+  svg_path = p.get_opt("svg")
+  if svg_path != nil
+    if write_compare_svg(svg_path, meta, pts.as_slice)
+      puts("wrote SVG: #{svg_path}")
+    else
+      puts("warning: failed to write SVG to #{svg_path}")
     end
   end
   0
@@ -444,6 +1152,8 @@ def main() -> I32
   p = ArgParser.new()
   p.register_flag("help")
   p.register_flag("h")
+  p.register_flag("lt-unit-rms")
+  p.register_flag("cosine")
   p.parse(argv, 1)
 
   if p.has_flag("help") or p.has_flag("h")
@@ -454,6 +1164,13 @@ def main() -> I32
   cmd = "info"
   if p.positionals.len > 0
     cmd = p.positionals[0]
+  end
+
+  if cmd == "gpu"
+    return run_gpu_info()
+  elsif cmd == "help"
+    print_usage()
+    return 0
   end
 
   task_raw = p.get_opt_or("task", "sorting")
@@ -467,9 +1184,8 @@ def main() -> I32
     return run_info(p, task_opt)
   elsif cmd == "train"
     return run_train(p, task_opt)
-  elsif cmd == "help"
-    print_usage()
-    return 0
+  elsif cmd == "compare"
+    return run_compare(p, task_opt)
   end
 
   puts("error: unknown command '#{cmd}'")

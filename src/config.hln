@@ -198,6 +198,8 @@ end
 struct ParamLayout
   in_proj_off: Usize
   in_proj_len: Usize
+  in_bias_off: Usize
+  in_bias_len: Usize
   blocks_off: Usize
   block_len: Usize
   n_blocks: Usize
@@ -231,7 +233,7 @@ struct ParamLayout
     when ChannelKind.subspace
       copies = cfg.copy_param_count()
     end
-    @in_proj_len + @n_blocks * @block_len + copies + 2 * @rank_half_len + @final_norm_len + @out_proj_len + @mem_len
+    @in_proj_len + @in_bias_len + @n_blocks * @block_len + copies + 2 * @rank_half_len + @final_norm_len + @out_proj_len + @mem_len
   end
 end
 
@@ -282,6 +284,10 @@ def param_layout_build(cfg: NntConfig) -> ParamLayout
   in_proj_len = cfg.input_dim * cfg.dim
   off += in_proj_len
 
+  in_bias_off = off
+  in_bias_len = cfg.dim
+  off += in_bias_len
+
   blocks_off = off
   block_len = cfg.block_param_count()
   n_blocks = cfg.n_blocks()
@@ -320,6 +326,7 @@ def param_layout_build(cfg: NntConfig) -> ParamLayout
 
   ParamLayout.new(
     in_proj_off, in_proj_len,
+    in_bias_off, in_bias_len,
     blocks_off, block_len, n_blocks,
     copy_off, copy_len,
     rank_v_off, rank_u_off, rank_half_len,

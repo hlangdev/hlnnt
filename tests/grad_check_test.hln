@@ -6,6 +6,7 @@ import config
 import transformer
 import channel
 import nnt
+import looped
 
 def check_close(a: F64, b: F64, tol: F64, msg: String) -> Bool
   diff = abs_f64(a - b)
@@ -260,7 +261,12 @@ def test_zero_state_guard() -> Void
   defer Heap.free_slice(mask)
   mask[2] = 1
 
-  # All-zero input keeps every cell inactive and produces finite zero logits and zero grads.
+  # Zero in_bias so all-zero input keeps every cell inactive and produces finite zero logits and zero grads.
+  bi: Usize = 0
+  while bi < model.layout.in_bias_len
+    model.params.set(model.layout.in_bias_off + bi, 0.0.to_f32)
+    bi += 1
+  end
   model.zero_grad()
   loss = nnt_fwd_bwd_bce(&model, &ws, x.ptr_at(0), targets.ptr_at(0), mask.ptr, 3, 2)
   assert(is_finite_f64(loss), "zero-input loss is finite")
@@ -323,4 +329,80 @@ def test_time_stepped_parity_grad() -> Void
     assert(diff / denom <= 0.02, "parity param[#{idx}] an=#{an} fd=#{fd}")
     idx += 1
   end
+end
+
+def run_looped_grad_check(cfg: LoopedConfig, n_passes: Usize, seq_len: Usize, seed_val: U64, label: String) -> Void
+  model = looped_model_init(cfg, seed_val)
+  ws = looped_workspace_alloc(cfg, seq_len, n_passes)
+  x = buf_f32_alloc(seq_len * cfg.input_dim)
+  targets = buf_f32_alloc(seq_len * cfg.output_dim)
+  mask = Heap.alloc_slice[U8](seq_len)
+  defer model.free()
+  defer ws.free()
+  defer x.free()
+  defer targets.free()
+  defer Heap.free_slice(mask)
+
+  gen = rng_seed(seed_val + 77)
+  i: Usize = 0
+  while i < seq_len * cfg.input_dim
+    x.set(i, gen.next_normal_f32(0.8.to_f32))
+    i += 1
+  end
+  i = 0
+  while i < seq_len * cfg.output_dim
+    targets.set(i, gen.next_bit())
+    i += 1
+  end
+  i = 0
+  while i < seq_len
+    if i >= seq_len / 2
+      mask[i] = 1
+    else
+      mask[i] = 0
+    end
+    i += 1
+  end
+
+  model.zero_grad()
+  _ = looped_fwd_bwd_bce(&model, &ws, x.ptr_at(0), targets.ptr_at(0), mask.ptr, seq_len, n_passes)
+
+  h = 0.001.to_f32
+  idx: Usize = 0
+  while idx < model.layout.total_params
+    orig = model.params.at(idx)
+    model.params.set(idx, orig + h)
+    looped_forward(&model, &ws, x.ptr_at(0), seq_len, n_passes)
+    lp = compute_bce_loss_and_grad(ws.logits.ptr_at(0), targets.ptr_at(0), mask.ptr, ws.d_logits.ptr_at(0), seq_len, cfg.output_dim)
+    model.params.set(idx, orig - h)
+    looped_forward(&model, &ws, x.ptr_at(0), seq_len, n_passes)
+    lm = compute_bce_loss_and_grad(ws.logits.ptr_at(0), targets.ptr_at(0), mask.ptr, ws.d_logits.ptr_at(0), seq_len, cfg.output_dim)
+    model.params.set(idx, orig)
+
+    fd = (lp - lm) / (2.0 * h.to_f64)
+    an = model.grads.at(idx).to_f64
+    diff = abs_f64(an - fd)
+    denom = max_f64(1.0, max_f64(abs_f64(an), abs_f64(fd)))
+    rel = diff / denom
+    assert(rel <= 0.015, "#{label} param[#{idx}] an=#{an} fd=#{fd} rel=#{rel}")
+    idx += 1
+  end
+end
+
+def test_looped_residual_grad() -> Void
+  cfg = LoopedConfig.new(
+    2, 4, 2, 8, 3, 2, 3, 3,
+    10000.0, 0.00001.to_f32,
+    true, false
+  )
+  run_looped_grad_check(cfg, 3, 4, 606, "looped_residual")
+end
+
+def test_looped_unit_rms_grad() -> Void
+  cfg = LoopedConfig.new(
+    1, 4, 2, 8, 3, 2, 3, 3,
+    10000.0, 0.00001.to_f32,
+    true, true
+  )
+  run_looped_grad_check(cfg, 3, 4, 707, "looped_unit_rms")
 end

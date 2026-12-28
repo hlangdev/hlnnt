@@ -1,0 +1,559 @@
+# Looped Transformer baseline (LT-L) with full BPTT backward pass for
+# apples-to-apples length-generalisation comparisons against NNT.
+
+import math_ops
+import rng
+import tensor
+import config
+import transformer
+import nnt
+
+struct LoopedConfig
+  layers: Usize
+  dim: Usize
+  heads: Usize
+  ffn_dim: Usize
+  input_dim: Usize
+  output_dim: Usize
+  min_passes: Usize
+  max_passes: Usize
+  rope_base: F64
+  norm_eps: F32
+  inject_input: Bool
+  unit_rms: Bool
+
+  @[nogc]
+  def head_dim() -> Usize
+    @dim / @heads
+  end
+
+  @[nogc]
+  def block_param_count() -> Usize
+    2 * @dim + 4 * @dim * @dim + 2 * @dim * @ffn_dim
+  end
+
+  @[nogc]
+  def validate() -> String?
+    if @layers == 0
+      return "looped layers must be positive"
+    end
+    if @dim == 0 or @ffn_dim == 0
+      return "looped dim and ffn_dim must be positive"
+    end
+    if @heads == 0 or (@dim % @heads) != 0
+      return "looped dim must be divisible by heads"
+    end
+    if ((@dim / @heads) % 2) != 0
+      return "looped head_dim (dim / heads) must be even for RoPE"
+    end
+    if @input_dim == 0 or @output_dim == 0
+      return "looped input_dim and output_dim must be positive"
+    end
+    if @min_passes == 0 or @max_passes < @min_passes
+      return "looped pass range must satisfy 1 <= min_passes <= max_passes"
+    end
+    nil
+  end
+end
+
+struct LoopedParamLayout
+  in_proj_off: Usize
+  in_proj_len: Usize
+  in_bias_off: Usize
+  in_bias_len: Usize
+  blocks_off: Usize
+  block_len: Usize
+  n_blocks: Usize
+  final_norm_off: Usize
+  final_norm_len: Usize
+  out_proj_off: Usize
+  out_proj_len: Usize
+  total_params: Usize
+
+  @[nogc]
+  def block_offset(layer_idx: Usize) -> Usize
+    @blocks_off + layer_idx * @block_len
+  end
+end
+
+@[nogc]
+def looped_param_layout_build(cfg: LoopedConfig) -> LoopedParamLayout
+  off: Usize = 0
+  in_proj_off = off
+  in_proj_len = cfg.input_dim * cfg.dim
+  off += in_proj_len
+
+  in_bias_off = off
+  in_bias_len = cfg.dim
+  off += in_bias_len
+
+  blocks_off = off
+  block_len = cfg.block_param_count()
+  n_blocks = cfg.layers
+  off += n_blocks * block_len
+
+  final_norm_off = off
+  final_norm_len = cfg.dim
+  off += final_norm_len
+
+  out_proj_off = off
+  out_proj_len = cfg.dim * cfg.output_dim
+  off += out_proj_len
+
+  LoopedParamLayout.new(
+    in_proj_off, in_proj_len,
+    in_bias_off, in_bias_len,
+    blocks_off, block_len, n_blocks,
+    final_norm_off, final_norm_len,
+    out_proj_off, out_proj_len,
+    off
+  )
+end
+
+# Parameter-matched single-block Looped Transformer (default d=64, ~50K params).
+@[nogc]
+def looped_config_matched(nnt_cfg: NntConfig, dim_override: Usize = 0, layers: Usize = 1) -> LoopedConfig
+  d = dim_override
+  if d == 0
+    # Match active parameter budget of nnt_cfg with an even-head_dim multiple of 8.
+    nnt_layout = param_layout_build(nnt_cfg)
+    target = nnt_layout.active_param_count(nnt_cfg)
+    cand: Usize = 8
+    best: Usize = 8
+    best_diff: Usize = 1000000000
+    while cand <= 256
+      per_blk = 2 * cand + 12 * cand * cand
+      tot = nnt_cfg.input_dim * cand + layers * per_blk + cand + cand * nnt_cfg.output_dim
+      diff: Usize = 0
+      if tot >= target
+        diff = tot - target
+      else
+        diff = target - tot
+      end
+      if diff < best_diff
+        best_diff = diff
+        best = cand
+      end
+      cand += 8
+    end
+    d = best
+  end
+  LoopedConfig.new(
+    layers, d, default_heads(d), 4 * d,
+    nnt_cfg.input_dim, nnt_cfg.output_dim,
+    nnt_cfg.min_passes, nnt_cfg.max_passes,
+    nnt_cfg.rope_base, nnt_cfg.norm_eps,
+    true, false
+  )
+end
+
+# Paper LT-12 baseline: 12 stacked blocks looped across 9..12 passes (d=40, ~231.8K params).
+@[nogc]
+def looped_config_lt12(nnt_cfg: NntConfig) -> LoopedConfig
+  LoopedConfig.new(
+    12, 40, 4, 160,
+    nnt_cfg.input_dim, nnt_cfg.output_dim,
+    nnt_cfg.min_passes, nnt_cfg.max_passes,
+    nnt_cfg.rope_base, nnt_cfg.norm_eps,
+    true, false
+  )
+end
+
+# Paper LS-18 strongest loop: LT-12 tower trained on 14..18 passes, tested at 18 passes.
+@[nogc]
+def looped_config_ls18(nnt_cfg: NntConfig) -> LoopedConfig
+  LoopedConfig.new(
+    12, 40, 4, 160,
+    nnt_cfg.input_dim, nnt_cfg.output_dim,
+    14, 18,
+    nnt_cfg.rope_base, nnt_cfg.norm_eps,
+    true, false
+  )
+end
+
+# Paper Table 10 parameter-matched 12-block loop: d=20, 2 heads, 9..12 passes (~58.3K params).
+@[nogc]
+def looped_config_lt12_small(nnt_cfg: NntConfig) -> LoopedConfig
+  LoopedConfig.new(
+    12, 20, 2, 80,
+    nnt_cfg.input_dim, nnt_cfg.output_dim,
+    nnt_cfg.min_passes, nnt_cfg.max_passes,
+    nnt_cfg.rope_base, nnt_cfg.norm_eps,
+    true, false
+  )
+end
+
+struct LoopedModel
+  cfg: LoopedConfig
+  layout: LoopedParamLayout
+  block_off: BlockOffsets
+  params: BufF32
+  grads: BufF32
+
+  @[nogc]
+  mut def zero_grad() -> Void
+    @grads.zero()
+  end
+
+  @[nogc]
+  mut def free() -> Void
+    @params.free()
+    @grads.free()
+  end
+end
+
+struct LoopedWorkspace
+  max_seq: Usize
+  max_passes: Usize
+  layers: Usize
+  dim: Usize
+  heads: Usize
+  ffn_dim: Usize
+  output_dim: Usize
+  n_acts: Usize
+  acts: Slice[BlockAct]
+
+  e_in: BufF32
+  # h_states: [(max_passes + 1) * max_seq * dim]
+  h_states: BufF32
+  # layer_states: [max_passes * (layers + 1) * max_seq * dim]
+  layer_states: BufF32
+  # inv_rms: [max_passes * max_seq] (used when unit_rms is true)
+  inv_rms: BufF32
+
+  top_hat: BufF32
+  top_normed: BufF32
+  final_inv_rms: BufF32
+  logits: BufF32
+
+  d_logits: BufF32
+  d_top_normed: BufF32
+  d_h_cur: BufF32
+  d_s: BufF32
+  d_s_prev: BufF32
+  d_e_in: BufF32
+  d_x_unused: BufF32
+
+  sc: BlockScratch
+
+  @[nogc]
+  def act_index(pass_idx: Usize, layer_idx: Usize) -> Usize
+    pass_idx * @layers + layer_idx
+  end
+
+  @[nogc]
+  def layer_state_off(pass_idx: Usize, layer_slot: Usize, seq_len: Usize) -> Usize
+    (pass_idx * (@layers + 1) + layer_slot) * seq_len * @dim
+  end
+
+  @[nogc]
+  mut def free() -> Void
+    i: Usize = 0
+    while i < @n_acts
+      @acts[i].free()
+      i += 1
+    end
+    if @n_acts > 0
+      Heap.free_slice(@acts)
+      @n_acts = 0
+    end
+    @e_in.free()
+    @h_states.free()
+    @layer_states.free()
+    @inv_rms.free()
+    @top_hat.free()
+    @top_normed.free()
+    @final_inv_rms.free()
+    @logits.free()
+    @d_logits.free()
+    @d_top_normed.free()
+    @d_h_cur.free()
+    @d_s.free()
+    @d_s_prev.free()
+    @d_e_in.free()
+    @d_x_unused.free()
+    @sc.free()
+  end
+end
+
+@[nogc]
+def looped_model_init(cfg: LoopedConfig, seed_val: U64) -> LoopedModel
+  layout = looped_param_layout_build(cfg)
+  block_off = block_offsets_build(cfg.dim, cfg.ffn_dim)
+  params = buf_f32_alloc(layout.total_params)
+  grads = buf_f32_alloc(layout.total_params)
+  gen = rng_seed(seed_val)
+
+  std_in = (1.0 / sqrt_f64(cfg.input_dim.to_f64)).to_f32
+  i: Usize = 0
+  while i < layout.in_proj_len
+    params.set(layout.in_proj_off + i, gen.next_normal_f32(std_in))
+    i += 1
+  end
+  i = 0
+  while i < layout.in_bias_len
+    params.set(layout.in_bias_off + i, gen.next_normal_f32((0.1).to_f32))
+    i += 1
+  end
+
+  l: Usize = 0
+  while l < cfg.layers
+    init_block_params(params.ptr_at(layout.block_offset(l)), block_off, cfg.dim, cfg.ffn_dim, &gen)
+    l += 1
+  end
+
+  i = 0
+  while i < layout.final_norm_len
+    params.set(layout.final_norm_off + i, 1.0.to_f32)
+    i += 1
+  end
+
+  std_out = (1.0 / sqrt_f64(cfg.dim.to_f64)).to_f32
+  i = 0
+  while i < layout.out_proj_len
+    params.set(layout.out_proj_off + i, gen.next_normal_f32(std_out))
+    i += 1
+  end
+
+  LoopedModel.new(cfg, layout, block_off, params, grads)
+end
+
+@[nogc]
+def looped_workspace_alloc(cfg: LoopedConfig, max_seq: Usize, max_passes: Usize) -> LoopedWorkspace
+  d = cfg.dim
+  td = max_seq * d
+  n_acts = max_passes * cfg.layers
+  acts = Heap.alloc_slice[BlockAct](max_usize(n_acts, 1))
+  i: Usize = 0
+  while i < n_acts
+    acts[i] = block_act_alloc(max_seq, d, cfg.heads, cfg.ffn_dim)
+    i += 1
+  end
+  LoopedWorkspace.new(
+    max_seq, max_passes, cfg.layers, d, cfg.heads, cfg.ffn_dim, cfg.output_dim,
+    n_acts, acts,
+    buf_f32_alloc(td),
+    buf_f32_alloc((max_passes + 1) * td),
+    buf_f32_alloc(max_passes * (cfg.layers + 1) * td),
+    buf_f32_alloc(max_passes * max_seq),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(max_seq),
+    buf_f32_alloc(max_seq * cfg.output_dim),
+    buf_f32_alloc(max_seq * cfg.output_dim),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(td),
+    buf_f32_alloc(max_seq * cfg.input_dim),
+    block_scratch_alloc(max_seq, d, cfg.ffn_dim)
+  )
+end
+
+@[nogc]
+def looped_forward(
+  model: Ptr[LoopedModel],
+  ws: Ptr[LoopedWorkspace],
+  x: Ptr[F32],
+  seq_len: Usize,
+  n_passes: Usize
+) -> Void
+  d = model.cfg.dim
+  td = seq_len * d
+  p_ptr = model.params.ptr_at(0)
+
+  matmul_f32(x, &p_ptr[model.layout.in_proj_off], ws.e_in.ptr_at(0), seq_len, model.cfg.input_dim, d)
+  b_in = &p_ptr[model.layout.in_bias_off]
+  t_eb: Usize = 0
+  while t_eb < seq_len
+    k_eb: Usize = 0
+    while k_eb < d
+      ws.e_in.set(t_eb * d + k_eb, (ws.e_in.at(t_eb * d + k_eb).to_f64 + b_in[k_eb].to_f64).to_f32)
+      k_eb += 1
+    end
+    t_eb += 1
+  end
+  zero_f32(ws.h_states.ptr_at(0), td)
+
+  p: Usize = 0
+  while p < n_passes
+    h_prev = ws.h_states.ptr_at(p * td)
+    h_next = ws.h_states.ptr_at((p + 1) * td)
+    s0 = ws.layer_states.ptr_at(ws.layer_state_off(p, 0, seq_len))
+
+    if model.cfg.inject_input
+      k: Usize = 0
+      while k < td
+        s0[k] = (h_prev[k].to_f64 + ws.e_in.at(k).to_f64).to_f32
+        k += 1
+      end
+    elsif p == 0
+      copy_f32(s0, ws.e_in.ptr_at(0), td)
+    else
+      copy_f32(s0, h_prev, td)
+    end
+
+    l: Usize = 0
+    while l < model.cfg.layers
+      s_in = ws.layer_states.ptr_at(ws.layer_state_off(p, l, seq_len))
+      s_out = ws.layer_states.ptr_at(ws.layer_state_off(p, l + 1, seq_len))
+      a_idx = ws.act_index(p, l)
+      b_off = model.layout.block_offset(l)
+      block_fwd(
+        s_in, s_out,
+        &p_ptr[b_off], model.block_off,
+        &ws.acts.ptr[a_idx], ws.sc.scores.ptr_at(0),
+        seq_len, d, model.cfg.heads, model.cfg.ffn_dim,
+        model.cfg.rope_base, model.cfg.norm_eps
+      )
+      l += 1
+    end
+
+    s_last = ws.layer_states.ptr_at(ws.layer_state_off(p, model.cfg.layers, seq_len))
+    if model.cfg.unit_rms
+      unit_rms_fwd(s_last, h_next, ws.inv_rms.ptr_at(p * seq_len), seq_len, d, model.cfg.norm_eps)
+    else
+      copy_f32(h_next, s_last, td)
+    end
+    p += 1
+  end
+
+  h_final = ws.h_states.ptr_at(n_passes * td)
+  rmsnorm_fwd(
+    h_final,
+    &p_ptr[model.layout.final_norm_off],
+    ws.top_hat.ptr_at(0),
+    ws.top_normed.ptr_at(0),
+    ws.final_inv_rms.ptr_at(0),
+    seq_len, d, model.cfg.norm_eps
+  )
+  matmul_f32(
+    ws.top_normed.ptr_at(0),
+    &p_ptr[model.layout.out_proj_off],
+    ws.logits.ptr_at(0),
+    seq_len, d, model.cfg.output_dim
+  )
+end
+
+@[nogc]
+def looped_backward(
+  model: Ptr[LoopedModel],
+  ws: Ptr[LoopedWorkspace],
+  x: Ptr[F32],
+  seq_len: Usize,
+  n_passes: Usize
+) -> Void
+  d = model.cfg.dim
+  td = seq_len * d
+  p_ptr = model.params.ptr_at(0)
+  g_ptr = model.grads.ptr_at(0)
+
+  zero_f32(ws.d_top_normed.ptr_at(0), td)
+  matmul_bwd_f32(
+    ws.top_normed.ptr_at(0),
+    &p_ptr[model.layout.out_proj_off],
+    ws.d_logits.ptr_at(0),
+    ws.d_top_normed.ptr_at(0),
+    &g_ptr[model.layout.out_proj_off],
+    seq_len, d, model.cfg.output_dim
+  )
+  zero_f32(ws.d_h_cur.ptr_at(0), td)
+  rmsnorm_bwd(
+    ws.top_hat.ptr_at(0),
+    &p_ptr[model.layout.final_norm_off],
+    ws.final_inv_rms.ptr_at(0),
+    ws.d_top_normed.ptr_at(0),
+    ws.d_h_cur.ptr_at(0),
+    &g_ptr[model.layout.final_norm_off],
+    seq_len, d
+  )
+
+  zero_f32(ws.d_e_in.ptr_at(0), td)
+
+  pi = n_passes.to_i64 - 1
+  while pi >= 0
+    p = pi.to_usize
+    if model.cfg.unit_rms
+      zero_f32(ws.d_s.ptr_at(0), td)
+      unit_rms_bwd(
+        ws.h_states.ptr_at((p + 1) * td),
+        ws.inv_rms.ptr_at(p * seq_len),
+        ws.d_h_cur.ptr_at(0),
+        ws.d_s.ptr_at(0),
+        seq_len, d
+      )
+    else
+      copy_f32(ws.d_s.ptr_at(0), ws.d_h_cur.ptr_at(0), td)
+    end
+
+    li = model.cfg.layers.to_i64 - 1
+    while li >= 0
+      l = li.to_usize
+      zero_f32(ws.d_s_prev.ptr_at(0), td)
+      s_in = ws.layer_states.ptr_at(ws.layer_state_off(p, l, seq_len))
+      a_idx = ws.act_index(p, l)
+      b_off = model.layout.block_offset(l)
+      block_bwd(
+        s_in,
+        ws.d_s.ptr_at(0),
+        ws.d_s_prev.ptr_at(0),
+        &p_ptr[b_off],
+        &g_ptr[b_off],
+        model.block_off,
+        &ws.acts.ptr[a_idx],
+        &ws.sc,
+        seq_len, d, model.cfg.heads, model.cfg.ffn_dim,
+        model.cfg.rope_base
+      )
+      copy_f32(ws.d_s.ptr_at(0), ws.d_s_prev.ptr_at(0), td)
+      li -= 1
+    end
+
+    if model.cfg.inject_input
+      add_scaled_f32(ws.d_e_in.ptr_at(0), ws.d_s.ptr_at(0), 1.0.to_f32, td)
+      copy_f32(ws.d_h_cur.ptr_at(0), ws.d_s.ptr_at(0), td)
+    elsif p == 0
+      add_scaled_f32(ws.d_e_in.ptr_at(0), ws.d_s.ptr_at(0), 1.0.to_f32, td)
+      zero_f32(ws.d_h_cur.ptr_at(0), td)
+    else
+      copy_f32(ws.d_h_cur.ptr_at(0), ws.d_s.ptr_at(0), td)
+    end
+    pi -= 1
+  end
+
+  matmul_bwd_f32(
+    x,
+    &p_ptr[model.layout.in_proj_off],
+    ws.d_e_in.ptr_at(0),
+    ws.d_x_unused.ptr_at(0),
+    &g_ptr[model.layout.in_proj_off],
+    seq_len, model.cfg.input_dim, d
+  )
+  db_in = &g_ptr[model.layout.in_bias_off]
+  t_db: Usize = 0
+  while t_db < seq_len
+    k_db: Usize = 0
+    while k_db < d
+      db_in[k_db] = (db_in[k_db].to_f64 + ws.d_e_in.at(t_db * d + k_db).to_f64).to_f32
+      k_db += 1
+    end
+    t_db += 1
+  end
+end
+
+@[nogc]
+def looped_fwd_bwd_bce(
+  model: Ptr[LoopedModel],
+  ws: Ptr[LoopedWorkspace],
+  x: Ptr[F32],
+  targets: Ptr[F32],
+  token_mask: Ptr[U8],
+  seq_len: Usize,
+  n_passes: Usize
+) -> F64
+  looped_forward(model, ws, x, seq_len, n_passes)
+  loss = compute_bce_loss_and_grad(ws.logits.ptr_at(0), targets, token_mask, ws.d_logits.ptr_at(0), seq_len, model.cfg.output_dim)
+  looped_backward(model, ws, x, seq_len, n_passes)
+  loss
+end

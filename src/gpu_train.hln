@@ -1,0 +1,2430 @@
+# Unified batched Vulkan GPU trainer & evaluator for both NNT and Looped Transformer.
+# Uses static pre-bound descriptor sets and single-submit command buffers via hlgpu.
+
+import "hlgpu/kernel"
+import "hlgpu/vk_compute"
+import "hlgpu/device"
+import math_ops
+import rng
+import tensor
+import config
+import transformer
+import channel
+import nnt
+import looped
+import tasks
+import gpu_kernels
+
+# Fast zero-allocation little-endian push constant buffer (<= 128 bytes).
+struct FastPush
+  data: StaticArray[U8, 128]
+  len: U32
+
+  @[nogc]
+  mut def reset() -> Void
+    @len = 0
+  end
+
+  @[nogc]
+  mut def u32(v: U32) -> Void
+    i = @len.to_usize
+    @data[i + 0] = (v & 0xFF).to_u8
+    @data[i + 1] = ((v >> 8) & 0xFF).to_u8
+    @data[i + 2] = ((v >> 16) & 0xFF).to_u8
+    @data[i + 3] = ((v >> 24) & 0xFF).to_u8
+    @len += 4
+  end
+
+  @[nogc]
+  mut def f32(v: F32) -> Void
+    self.u32(bitcast[U32](v))
+  end
+end
+
+@[nogc]
+def fast_push_new() -> FastPush
+  FastPush.new(StaticArray[U8, 128].zero(), 0)
+end
+
+# Static pre-bound (ComputePipeline, VkDescriptorSet) pair for zero-allocation dispatch.
+struct BoundOp
+  pipe_handle: VkPipelineHandle
+  dset: U64
+  valid: Bool
+
+  @[nogc]
+  def dispatch(ctx: Ptr[VkComputeCtx], push: Ptr[FastPush], gx: U32, gy: U32 = 1, gz: U32 = 1) -> Bool
+    if !@valid or gx == 0 or gy == 0 or gz == 0
+      return false
+    end
+    ph = @pipe_handle
+    p_ptr: Ptr[U8]? = nil
+    if push.len > 0
+      p_ptr = &push.data[0]
+    end
+    vkc_cmd_dispatch_pass(ctx, &ph, @dset, p_ptr, push.len, gx, gy, gz)
+  end
+
+  @[nogc]
+  mut def free(ctx: Ptr[VkComputeCtx]) -> Void
+    if @valid and @dset != 0
+      vkc_free_desc_set(ctx, @pipe_handle.desc_pool, @dset)
+    end
+    @dset = 0
+    @valid = false
+  end
+end
+
+def bind_op(ctx: Ptr[VkComputeCtx], pipe: ComputePipeline, bufs: Slice[GpuBuffer]) -> BoundOp
+  if !pipe.is_valid() or bufs.len > 32
+    return BoundOp.new(VkPipelineHandle.zero(), 0, false)
+  end
+  handles = StaticArray[U64, 32].zero()
+  sizes = StaticArray[U64, 32].zero()
+  i: Usize = 0
+  while i < bufs.len
+    if !bufs[i].is_valid()
+      return BoundOp.new(VkPipelineHandle.zero(), 0, false)
+    end
+    handles[i] = bufs[i].raw_vk_buffer()
+    sizes[i] = bufs[i].size_bytes()
+    i += 1
+  end
+  ph = pipe.raw_handle()
+  dset: U64 = 0
+  if !vkc_alloc_and_bind_desc_set(ctx, &ph, &handles[0], &sizes[0], bufs.len.to_u32, &dset)
+    return BoundOp.new(VkPipelineHandle.zero(), 0, false)
+  end
+  BoundOp.new(ph, dset, true)
+end
+
+# Compiled shader library shared across trainers on one GpuDevice.
+class GpuContext
+  dev: GpuDevice
+  valid: Bool
+  p_zero: ComputePipeline
+  p_axpby: ComputePipeline
+  p_check_act: ComputePipeline
+  p_lin_fwd: ComputePipeline
+  p_lin_bwdx: ComputePipeline
+  p_lin_bwdw: ComputePipeline
+  p_rms_fwd: ComputePipeline
+  p_rms_bwdx: ComputePipeline
+  p_rms_bwdg: ComputePipeline
+  p_rope: ComputePipeline
+  p_attn_fwd: ComputePipeline
+  p_attn_bwdq: ComputePipeline
+  p_attn_bwdkv: ComputePipeline
+  p_gelu_fwd: ComputePipeline
+  p_gelu_bwd: ComputePipeline
+  p_ch_copy_fwd: ComputePipeline
+  p_ch_rz_fwd: ComputePipeline
+  p_ch_ru_fwd: ComputePipeline
+  p_ch_rdz_bwd: ComputePipeline
+  p_ch_bwd_h: ComputePipeline
+  p_ch_bwd_ein: ComputePipeline
+  p_ch_bwd_a: ComputePipeline
+  p_ch_bwd_vu: ComputePipeline
+  p_top_fwd: ComputePipeline
+  p_top_bwd: ComputePipeline
+  p_bce: ComputePipeline
+  p_reduce: ComputePipeline
+  p_adamw: ComputePipeline
+  p_bias_add: ComputePipeline
+  p_bias_bwd: ComputePipeline
+  p_dropout: ComputePipeline
+  p_lin_fwd_t: ComputePipeline
+  p_lin_bwdx_t: ComputePipeline
+  p_ch_copy_fwd_t: ComputePipeline
+  p_ch_bwd_h_t: ComputePipeline
+
+  def initialize(
+    @dev: GpuDevice,
+    @valid: Bool,
+    @p_zero: ComputePipeline,
+    @p_axpby: ComputePipeline,
+    @p_check_act: ComputePipeline,
+    @p_lin_fwd: ComputePipeline,
+    @p_lin_bwdx: ComputePipeline,
+    @p_lin_bwdw: ComputePipeline,
+    @p_rms_fwd: ComputePipeline,
+    @p_rms_bwdx: ComputePipeline,
+    @p_rms_bwdg: ComputePipeline,
+    @p_rope: ComputePipeline,
+    @p_attn_fwd: ComputePipeline,
+    @p_attn_bwdq: ComputePipeline,
+    @p_attn_bwdkv: ComputePipeline,
+    @p_gelu_fwd: ComputePipeline,
+    @p_gelu_bwd: ComputePipeline,
+    @p_ch_copy_fwd: ComputePipeline,
+    @p_ch_rz_fwd: ComputePipeline,
+    @p_ch_ru_fwd: ComputePipeline,
+    @p_ch_rdz_bwd: ComputePipeline,
+    @p_ch_bwd_h: ComputePipeline,
+    @p_ch_bwd_ein: ComputePipeline,
+    @p_ch_bwd_a: ComputePipeline,
+    @p_ch_bwd_vu: ComputePipeline,
+    @p_top_fwd: ComputePipeline,
+    @p_top_bwd: ComputePipeline,
+    @p_bce: ComputePipeline,
+    @p_reduce: ComputePipeline,
+    @p_adamw: ComputePipeline,
+    @p_bias_add: ComputePipeline,
+    @p_bias_bwd: ComputePipeline,
+    @p_dropout: ComputePipeline,
+    @p_lin_fwd_t: ComputePipeline,
+    @p_lin_bwdx_t: ComputePipeline,
+    @p_ch_copy_fwd_t: ComputePipeline,
+    @p_ch_bwd_h_t: ComputePipeline
+  )
+  end
+
+  def raw_ctx() -> Ptr[VkComputeCtx]
+    ctx_opt = @dev.ctx
+    if ctx_opt == nil
+      return bitcast[Ptr[VkComputeCtx]](0.to_usize)
+    end
+    ctx_opt
+  end
+
+  def device_name() -> String
+    @dev.info().name
+  end
+
+  def is_hardware_gpu() -> Bool
+    dt = @dev.info().device_type
+    dt == 1 or dt == 2 or dt == 3
+  end
+
+  def destroy() -> Void
+    if !@valid
+      return
+    end
+    @p_zero.destroy()
+    @p_axpby.destroy()
+    @p_check_act.destroy()
+    @p_lin_fwd.destroy()
+    @p_lin_bwdx.destroy()
+    @p_lin_bwdw.destroy()
+    @p_rms_fwd.destroy()
+    @p_rms_bwdx.destroy()
+    @p_rms_bwdg.destroy()
+    @p_rope.destroy()
+    @p_attn_fwd.destroy()
+    @p_attn_bwdq.destroy()
+    @p_attn_bwdkv.destroy()
+    @p_gelu_fwd.destroy()
+    @p_gelu_bwd.destroy()
+    @p_ch_copy_fwd.destroy()
+    @p_ch_rz_fwd.destroy()
+    @p_ch_ru_fwd.destroy()
+    @p_ch_rdz_bwd.destroy()
+    @p_ch_bwd_h.destroy()
+    @p_ch_bwd_ein.destroy()
+    @p_ch_bwd_a.destroy()
+    @p_ch_bwd_vu.destroy()
+    @p_top_fwd.destroy()
+    @p_top_bwd.destroy()
+    @p_bce.destroy()
+    @p_reduce.destroy()
+    @p_adamw.destroy()
+    @p_bias_add.destroy()
+    @p_bias_bwd.destroy()
+    @p_dropout.destroy()
+    @p_lin_fwd_t.destroy()
+    @p_lin_bwdx_t.destroy()
+    @p_ch_copy_fwd_t.destroy()
+    @p_ch_bwd_h_t.destroy()
+    @dev.destroy()
+    @valid = false
+  end
+end
+
+def gpu_context_create(device_index: I32 = -1) -> GpuContext?
+  dev_opt = gpu_create_device(device_index)
+  if dev_opt == nil
+    return nil
+  end
+  dev = dev_opt
+  p_zero = dev.create_pipeline_from_builder(k_zero_f32_builder())
+  p_axpby = dev.create_pipeline_from_builder(k_axpby_f32_builder())
+  p_check_act = dev.create_pipeline_from_builder(k_check_active_mask_builder())
+  p_lin_fwd = dev.create_pipeline_from_builder(k_linear_fwd_builder())
+  p_lin_bwdx = dev.create_pipeline_from_builder(k_linear_bwd_x_builder())
+  p_lin_bwdw = dev.create_pipeline_from_builder(k_linear_bwd_w_builder())
+  p_rms_fwd = dev.create_pipeline_from_builder(k_rmsnorm_fwd_builder())
+  p_rms_bwdx = dev.create_pipeline_from_builder(k_rmsnorm_bwd_x_builder())
+  p_rms_bwdg = dev.create_pipeline_from_builder(k_rmsnorm_bwd_gamma_builder())
+  p_rope = dev.create_pipeline_from_builder(k_rope_inplace_builder())
+  p_attn_fwd = dev.create_pipeline_from_builder(k_causal_attn_fwd_builder())
+  p_attn_bwdq = dev.create_pipeline_from_builder(k_causal_attn_bwd_q_builder())
+  p_attn_bwdkv = dev.create_pipeline_from_builder(k_causal_attn_bwd_kv_builder())
+  p_gelu_fwd = dev.create_pipeline_from_builder(k_gelu_fwd_builder())
+  p_gelu_bwd = dev.create_pipeline_from_builder(k_gelu_bwd_builder())
+  p_ch_copy_fwd = dev.create_pipeline_from_builder(k_channel_copy_fwd_builder())
+  p_ch_rz_fwd = dev.create_pipeline_from_builder(k_channel_rank_z_fwd_builder())
+  p_ch_ru_fwd = dev.create_pipeline_from_builder(k_channel_rank_u_fwd_builder())
+  p_ch_rdz_bwd = dev.create_pipeline_from_builder(k_channel_rank_dz_bwd_builder())
+  p_ch_bwd_h = dev.create_pipeline_from_builder(k_channel_bwd_h_builder())
+  p_ch_bwd_ein = dev.create_pipeline_from_builder(k_channel_bwd_ein_builder())
+  p_ch_bwd_a = dev.create_pipeline_from_builder(k_channel_bwd_a_builder())
+  p_ch_bwd_vu = dev.create_pipeline_from_builder(k_channel_bwd_vu_builder())
+  p_top_fwd = dev.create_pipeline_from_builder(k_top_mean_fwd_builder())
+  p_top_bwd = dev.create_pipeline_from_builder(k_top_mean_bwd_builder())
+  p_bce = dev.create_pipeline_from_builder(k_bce_loss_grad_builder())
+  p_reduce = dev.create_pipeline_from_builder(k_reduce_sum_f32_builder())
+  p_adamw = dev.create_pipeline_from_builder(k_adamw_step_builder())
+  p_bias_add = dev.create_pipeline_from_builder(k_bias_add_f32_builder())
+  p_bias_bwd = dev.create_pipeline_from_builder(k_bias_bwd_f32_builder())
+  p_dropout = dev.create_pipeline_from_builder(k_dropout_f32_builder())
+  p_lin_fwd_t = dev.create_pipeline_from_builder(k_linear_fwd_tiled_builder())
+  p_lin_bwdx_t = dev.create_pipeline_from_builder(k_linear_bwd_x_tiled_builder())
+  p_ch_copy_fwd_t = dev.create_pipeline_from_builder(k_channel_copy_fwd_tiled_builder())
+  p_ch_bwd_h_t = dev.create_pipeline_from_builder(k_channel_bwd_h_tiled_builder())
+
+  if p_zero == nil or p_axpby == nil or p_check_act == nil or p_lin_fwd == nil or \
+     p_lin_bwdx == nil or p_lin_bwdw == nil or p_rms_fwd == nil or p_rms_bwdx == nil or \
+     p_rms_bwdg == nil or p_rope == nil or p_attn_fwd == nil or p_attn_bwdq == nil or \
+     p_attn_bwdkv == nil or p_gelu_fwd == nil or p_gelu_bwd == nil or p_ch_copy_fwd == nil or \
+     p_ch_rz_fwd == nil or p_ch_ru_fwd == nil or p_ch_rdz_bwd == nil or p_ch_bwd_h == nil or \
+     p_ch_bwd_ein == nil or p_ch_bwd_a == nil or p_ch_bwd_vu == nil or p_top_fwd == nil or \
+     p_top_bwd == nil or p_bce == nil or p_reduce == nil or p_adamw == nil or \
+     p_bias_add == nil or p_bias_bwd == nil or p_dropout == nil or \
+     p_lin_fwd_t == nil or p_lin_bwdx_t == nil or p_ch_copy_fwd_t == nil or p_ch_bwd_h_t == nil
+    dev.destroy()
+    return nil
+  end
+
+  GpuContext.new(
+    dev, true,
+    p_zero, p_axpby, p_check_act,
+    p_lin_fwd, p_lin_bwdx, p_lin_bwdw,
+    p_rms_fwd, p_rms_bwdx, p_rms_bwdg,
+    p_rope, p_attn_fwd, p_attn_bwdq, p_attn_bwdkv,
+    p_gelu_fwd, p_gelu_bwd,
+    p_ch_copy_fwd, p_ch_rz_fwd, p_ch_ru_fwd, p_ch_rdz_bwd,
+    p_ch_bwd_h, p_ch_bwd_ein, p_ch_bwd_a, p_ch_bwd_vu,
+    p_top_fwd, p_top_bwd, p_bce, p_reduce, p_adamw,
+    p_bias_add, p_bias_bwd, p_dropout,
+    p_lin_fwd_t, p_lin_bwdx_t, p_ch_copy_fwd_t, p_ch_bwd_h_t
+  )
+end
+
+# Dynamic activation offsets inside acts_buf for a given (batch, seq_len, passes) call.
+# Works identically for both NNT (n_cells=L*W, block_layers=1) and Looped Transformer (n_cells=1, block_layers=L).
+struct ActOffsets
+  e_in: U32
+  h_states: U32
+  h_stride: U32
+  u_states: U32
+  u_stride: U32
+  block_out_tmp: U32
+  unit_ir: U32
+  unit_ir_stride: U32
+  block_acts: U32
+  block_act_stride: U32
+  # Per-block-slot sub-offsets relative to slot start:
+  o_x1_hat: U32
+  o_n1_out: U32
+  o_ir1: U32
+  o_q: U32
+  o_k: U32
+  o_v: U32
+  o_probs: U32
+  o_ctx: U32
+  o_h1: U32
+  o_x2_hat: U32
+  o_n2_out: U32
+  o_ir2: U32
+  o_ffn_pre: U32
+  o_ffn_act: U32
+  z_rank: U32
+  z_rank_stride: U32
+  top_mean: U32
+  top_hat: U32
+  top_normed: U32
+  final_ir: U32
+  total_floats: U32
+end
+
+@[nogc]
+def compute_act_offsets(
+  batch: U32,
+  n_cells: U32,
+  block_layers: U32,
+  seq_len: U32,
+  dim: U32,
+  heads: U32,
+  ffn_dim: U32,
+  n_edges: U32,
+  rank: U32,
+  n_passes: U32,
+  eval_only: Bool
+) -> ActOffsets
+  btd = batch * seq_len * dim
+  bct = batch * n_cells * seq_len
+  bctd = bct * dim
+  bctf = bct * ffn_dim
+  bchtt = batch * n_cells * heads * seq_len * seq_len
+
+  # Per-block activation layout
+  bo: U32 = 0
+  o_x1_hat = bo; bo += bctd
+  o_n1_out = bo; bo += bctd
+  o_ir1 = bo; bo += bct
+  o_q = bo; bo += bctd
+  o_k = bo; bo += bctd
+  o_v = bo; bo += bctd
+  o_probs = bo; bo += bchtt
+  o_ctx = bo; bo += bctd
+  o_h1 = bo; bo += bctd
+  o_x2_hat = bo; bo += bctd
+  o_n2_out = bo; bo += bctd
+  o_ir2 = bo; bo += bct
+  o_ffn_pre = bo; bo += bctf
+  o_ffn_act = bo; bo += bctf
+  block_act_stride = bo
+
+  h_slots: U32 = n_passes + 1
+  u_slots: U32 = n_passes * block_layers
+  act_slots: U32 = n_passes * block_layers
+  z_slots: U32 = n_passes
+  ir_slots: U32 = n_passes
+  if eval_only
+    h_slots = 2
+    u_slots = 2
+    act_slots = 1
+    z_slots = 1
+    ir_slots = 1
+  end
+
+  off: U32 = 0
+  e_in = off; off += btd
+  h_states = off; off += h_slots * bctd
+  u_states = off; off += u_slots * bctd
+  block_out_tmp = off; off += bctd
+  unit_ir = off; off += ir_slots * bct
+  block_acts = off; off += act_slots * block_act_stride
+  z_rank_stride = batch * n_edges * seq_len * rank
+  z_rank = off; off += z_slots * z_rank_stride
+  top_mean = off; off += btd
+  top_hat = off; off += btd
+  top_normed = off; off += btd
+  final_ir = off; off += batch * seq_len
+
+  ActOffsets.new(
+    e_in, h_states, bctd, u_states, bctd,
+    block_out_tmp, unit_ir, bct, block_acts, block_act_stride,
+    o_x1_hat, o_n1_out, o_ir1, o_q, o_k, o_v, o_probs, o_ctx, o_h1,
+    o_x2_hat, o_n2_out, o_ir2, o_ffn_pre, o_ffn_act,
+    z_rank, z_rank_stride,
+    top_mean, top_hat, top_normed, final_ir,
+    off
+  )
+end
+
+struct ScratchOffsets
+  d_logits: U32
+  loss_elems: U32
+  d_top_normed: U32
+  d_top_mean: U32
+  d_h_cur: U32
+  d_h_prev: U32
+  d_u: U32
+  d_block_out: U32
+  d_e_in: U32
+  d_h1: U32
+  d_ffn_act: U32
+  d_ffn_pre: U32
+  d_n2: U32
+  d_ctx: U32
+  d_q: U32
+  d_k: U32
+  d_v: U32
+  d_n1: U32
+  d_sc: U32
+  dz_rank: U32
+  partials: U32
+  total_floats: U32
+end
+
+@[nogc]
+def compute_scratch_offsets(
+  batch: U32,
+  n_cells: U32,
+  seq_len: U32,
+  dim: U32,
+  heads: U32,
+  ffn_dim: U32,
+  output_dim: U32,
+  n_edges: U32,
+  rank: U32
+) -> ScratchOffsets
+  bto = batch * seq_len * output_dim
+  btd = batch * seq_len * dim
+  bctd = batch * n_cells * seq_len * dim
+  bctf = batch * n_cells * seq_len * ffn_dim
+  bchtt = batch * n_cells * heads * seq_len * seq_len
+  dz_sz = batch * n_edges * seq_len * rank
+
+  off: U32 = 0
+  d_logits = off; off += bto
+  loss_elems = off; off += bto
+  d_top_normed = off; off += btd
+  d_top_mean = off; off += btd
+  d_h_cur = off; off += bctd
+  d_h_prev = off; off += bctd
+  d_u = off; off += bctd
+  d_block_out = off; off += bctd
+  d_e_in = off; off += btd
+  d_h1 = off; off += bctd
+  d_ffn_act = off; off += bctf
+  d_ffn_pre = off; off += bctf
+  d_n2 = off; off += bctd
+  d_ctx = off; off += bctd
+  d_q = off; off += bctd
+  d_k = off; off += bctd
+  d_v = off; off += bctd
+  d_n1 = off; off += bctd
+  d_sc = off; off += bchtt
+  dz_rank = off; off += dz_sz
+  partials = off; off += 64 # stage-1 partial reduction buffer (up to 64 workgroups)
+
+  ScratchOffsets.new(
+    d_logits, loss_elems, d_top_normed, d_top_mean,
+    d_h_cur, d_h_prev, d_u, d_block_out, d_e_in,
+    d_h1, d_ffn_act, d_ffn_pre, d_n2, d_ctx,
+    d_q, d_k, d_v, d_n1, d_sc, dz_rank, partials,
+    off
+  )
+end
+
+struct StepResult
+  loss: F64
+  grad_norm: F64
+end
+
+struct EvalResult
+  loss: F64
+  bit_acc: F64
+  seq_acc: F64
+  correct_bits: Usize
+  total_bits: Usize
+  seq_ok: Usize
+  episodes: Usize
+end
+
+# Unified GPU Trainer supporting both NNT (is_looped=false) and Looped Transformer (is_looped=true).
+class GpuTrainer
+  gctx: GpuContext
+  is_looped: Bool
+  # Unified model dimensions
+  n_cells: U32
+  grid_layers: U32
+  grid_width: U32
+  block_layers: U32 # 1 for NNT, L for Looped Transformer
+  n_blocks: U32
+  dim: U32
+  heads: U32
+  ffn_dim: U32
+  rank: U32
+  n_edges: U32
+  input_dim: U32
+  output_dim: U32
+  sharing_mode: U32
+  channel_kind: U32
+  zero_state_guard: Bool
+  inject_input: Bool
+  unit_rms: Bool
+  rope_base: F32
+  norm_eps: F32
+
+  # Parameter offsets
+  total_params: U32
+  in_proj_off: U32
+  in_bias_off: U32
+  blocks_off: U32
+  block_len: U32
+  copy_off: U32
+  rank_v_off: U32
+  rank_u_off: U32
+  final_norm_off: U32
+  out_proj_off: U32
+  boff: BlockOffsets
+
+  # Capacities
+  max_batch: U32
+  max_seq: U32
+  max_passes: U32
+  acts_cap: U32
+  scratch_cap: U32
+  active_cap: U32
+  io_x_cap: U32
+  io_tgt_cap: U32
+  io_mask_cap: U32
+
+  # Optimizer state
+  lr: F64
+  beta1: F64
+  beta2: F64
+  opt_eps: F64
+  weight_decay: F64
+  max_grad_norm: F64
+  dropout: F32
+  drop_seed: U32
+  step_count: U64
+
+  # Device buffers
+  params_buf: GpuBuffer
+  grads_buf: GpuBuffer
+  opt_m_buf: GpuBuffer
+  opt_v_buf: GpuBuffer
+  acts_buf: GpuBuffer
+  scratch_buf: GpuBuffer
+  active_buf: GpuBuffer
+  edge_src_buf: GpuBuffer
+  edge_dst_buf: GpuBuffer
+  dst_csr_off_buf: GpuBuffer
+  dst_csr_idx_buf: GpuBuffer
+  src_csr_off_buf: GpuBuffer
+  src_csr_idx_buf: GpuBuffer
+  io_x_buf: GpuBuffer
+  io_tgt_buf: GpuBuffer
+  io_mask_buf: GpuBuffer
+  io_inv_buf: GpuBuffer
+  io_logits_buf: GpuBuffer
+  io_stats_buf: GpuBuffer
+
+  # Pre-bound static descriptor ops
+  op_zero_grads: BoundOp
+  op_zero_acts: BoundOp
+  op_zero_scr: BoundOp
+  op_axpby_act: BoundOp
+  op_axpby_scr: BoundOp
+  op_check_act: BoundOp
+  op_lin_fwd_in: BoundOp
+  op_lin_fwd_act: BoundOp
+  op_lin_fwd_out: BoundOp
+  op_lin_bwdx_scr: BoundOp
+  op_lin_bwdw_in: BoundOp
+  op_lin_bwdw_act: BoundOp
+  op_rms_fwd: BoundOp
+  op_rms_bwdx: BoundOp
+  op_rms_bwdg: BoundOp
+  op_rope_act: BoundOp
+  op_rope_scr: BoundOp
+  op_attn_fwd: BoundOp
+  op_attn_bwdq: BoundOp
+  op_attn_bwdkv: BoundOp
+  op_gelu_fwd: BoundOp
+  op_gelu_bwd: BoundOp
+  op_ch_copy_fwd: BoundOp
+  op_ch_rz_fwd: BoundOp
+  op_ch_ru_fwd: BoundOp
+  op_ch_rdz_bwd: BoundOp
+  op_ch_bwd_h: BoundOp
+  op_ch_bwd_ein: BoundOp
+  op_ch_bwd_a: BoundOp
+  op_ch_bwd_vu: BoundOp
+  op_top_fwd: BoundOp
+  op_top_bwd: BoundOp
+  op_bce: BoundOp
+  op_red_loss1: BoundOp
+  op_red_loss2: BoundOp
+  op_red_gn1: BoundOp
+  op_red_gn2: BoundOp
+  op_adamw: BoundOp
+  op_bias_add_act: BoundOp
+  op_bias_bwd_scr: BoundOp
+  op_drop_act: BoundOp
+  op_drop_scr: BoundOp
+  op_lin_fwd_t_act: BoundOp
+  op_lin_bwdx_t_scr: BoundOp
+  op_ch_copy_fwd_t: BoundOp
+  op_ch_bwd_h_t: BoundOp
+
+  # Reusable host staging buffers
+  h_x: BufF32
+  h_tgt: BufF32
+  h_mask: Slice[U32]
+  h_inv: BufF32
+  h_logits: BufF32
+  h_stats: BufF32
+  alive: Bool
+
+  def initialize(
+    @gctx: GpuContext,
+    @is_looped: Bool,
+    @n_cells: U32,
+    @grid_layers: U32,
+    @grid_width: U32,
+    @block_layers: U32,
+    @n_blocks: U32,
+    @dim: U32,
+    @heads: U32,
+    @ffn_dim: U32,
+    @rank: U32,
+    @n_edges: U32,
+    @input_dim: U32,
+    @output_dim: U32,
+    @sharing_mode: U32,
+    @channel_kind: U32,
+    @zero_state_guard: Bool,
+    @inject_input: Bool,
+    @unit_rms: Bool,
+    @rope_base: F32,
+    @norm_eps: F32,
+    @total_params: U32,
+    @in_proj_off: U32,
+    @in_bias_off: U32,
+    @blocks_off: U32,
+    @block_len: U32,
+    @copy_off: U32,
+    @rank_v_off: U32,
+    @rank_u_off: U32,
+    @final_norm_off: U32,
+    @out_proj_off: U32,
+    @boff: BlockOffsets,
+    @max_batch: U32,
+    @max_seq: U32,
+    @max_passes: U32,
+    @acts_cap: U32,
+    @scratch_cap: U32,
+    @active_cap: U32,
+    @io_x_cap: U32,
+    @io_tgt_cap: U32,
+    @io_mask_cap: U32,
+    @lr: F64,
+    @beta1: F64,
+    @beta2: F64,
+    @opt_eps: F64,
+    @weight_decay: F64,
+    @max_grad_norm: F64,
+    @dropout: F32,
+    @drop_seed: U32,
+    @params_buf: GpuBuffer,
+    @grads_buf: GpuBuffer,
+    @opt_m_buf: GpuBuffer,
+    @opt_v_buf: GpuBuffer,
+    @acts_buf: GpuBuffer,
+    @scratch_buf: GpuBuffer,
+    @active_buf: GpuBuffer,
+    @edge_src_buf: GpuBuffer,
+    @edge_dst_buf: GpuBuffer,
+    @dst_csr_off_buf: GpuBuffer,
+    @dst_csr_idx_buf: GpuBuffer,
+    @src_csr_off_buf: GpuBuffer,
+    @src_csr_idx_buf: GpuBuffer,
+    @io_x_buf: GpuBuffer,
+    @io_tgt_buf: GpuBuffer,
+    @io_mask_buf: GpuBuffer,
+    @io_inv_buf: GpuBuffer,
+    @io_logits_buf: GpuBuffer,
+    @io_stats_buf: GpuBuffer,
+    @op_zero_grads: BoundOp,
+    @op_zero_acts: BoundOp,
+    @op_zero_scr: BoundOp,
+    @op_axpby_act: BoundOp,
+    @op_axpby_scr: BoundOp,
+    @op_check_act: BoundOp,
+    @op_lin_fwd_in: BoundOp,
+    @op_lin_fwd_act: BoundOp,
+    @op_lin_fwd_out: BoundOp,
+    @op_lin_bwdx_scr: BoundOp,
+    @op_lin_bwdw_in: BoundOp,
+    @op_lin_bwdw_act: BoundOp,
+    @op_rms_fwd: BoundOp,
+    @op_rms_bwdx: BoundOp,
+    @op_rms_bwdg: BoundOp,
+    @op_rope_act: BoundOp,
+    @op_rope_scr: BoundOp,
+    @op_attn_fwd: BoundOp,
+    @op_attn_bwdq: BoundOp,
+    @op_attn_bwdkv: BoundOp,
+    @op_gelu_fwd: BoundOp,
+    @op_gelu_bwd: BoundOp,
+    @op_ch_copy_fwd: BoundOp,
+    @op_ch_rz_fwd: BoundOp,
+    @op_ch_ru_fwd: BoundOp,
+    @op_ch_rdz_bwd: BoundOp,
+    @op_ch_bwd_h: BoundOp,
+    @op_ch_bwd_ein: BoundOp,
+    @op_ch_bwd_a: BoundOp,
+    @op_ch_bwd_vu: BoundOp,
+    @op_top_fwd: BoundOp,
+    @op_top_bwd: BoundOp,
+    @op_bce: BoundOp,
+    @op_red_loss1: BoundOp,
+    @op_red_loss2: BoundOp,
+    @op_red_gn1: BoundOp,
+    @op_red_gn2: BoundOp,
+    @op_adamw: BoundOp,
+    @op_bias_add_act: BoundOp,
+    @op_bias_bwd_scr: BoundOp,
+    @op_drop_act: BoundOp,
+    @op_drop_scr: BoundOp,
+    @op_lin_fwd_t_act: BoundOp,
+    @op_lin_bwdx_t_scr: BoundOp,
+    @op_ch_copy_fwd_t: BoundOp,
+    @op_ch_bwd_h_t: BoundOp,
+    @h_x: BufF32,
+    @h_tgt: BufF32,
+    @h_mask: Slice[U32],
+    @h_inv: BufF32,
+    @h_logits: BufF32,
+    @h_stats: BufF32
+  )
+    @step_count = 0
+    @alive = true
+  end
+
+  def upload_params(params: Slice[F32]) -> Bool
+    @params_buf.upload_f32(params)
+  end
+
+  def download_params(dst: Slice[F32]) -> Bool
+    @params_buf.download_f32_into(dst)
+  end
+
+  def download_grads(dst: Slice[F32]) -> Bool
+    @grads_buf.download_f32_into(dst)
+  end
+
+  def download_logits(dst: Slice[F32]) -> Bool
+    @io_logits_buf.download_f32_into(dst)
+  end
+
+  priv def dispatch_lin_fwd_act(
+    ctx: Ptr[VkComputeCtx],
+    m_rows: U32,
+    k_in: U32,
+    n_out: U32,
+    c: U32,
+    seq_len: U32,
+    sh: U32,
+    w: U32,
+    x_off: U32,
+    w_off: U32,
+    w_stride: U32,
+    res_off: U32,
+    y_off: U32,
+    has_res: U32,
+    active_off: U32,
+    use_active: U32
+  ) -> Bool
+    ps = fast_push_new()
+    if sh == 0
+      ps.u32(m_rows); ps.u32(k_in); ps.u32(n_out); ps.u32(seq_len)
+      ps.u32(x_off); ps.u32(w_off); ps.u32(res_off); ps.u32(y_off)
+      ps.u32(has_res); ps.u32(active_off); ps.u32(use_active)
+      return @op_lin_fwd_t_act.dispatch(ctx, &ps, div_ceil_u32(n_out, 16), div_ceil_u32(m_rows, 16))
+    end
+    ps.u32(m_rows); ps.u32(k_in); ps.u32(n_out); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(x_off); ps.u32(w_off); ps.u32(w_stride)
+    ps.u32(res_off); ps.u32(y_off); ps.u32(has_res); ps.u32(active_off); ps.u32(use_active)
+    @op_lin_fwd_act.dispatch(ctx, &ps, div_ceil_u32(m_rows * n_out, 64))
+  end
+
+  priv def dispatch_lin_bwdx_scr(
+    ctx: Ptr[VkComputeCtx],
+    m_rows: U32,
+    k_in: U32,
+    n_out: U32,
+    c: U32,
+    seq_len: U32,
+    sh: U32,
+    w: U32,
+    dy_off: U32,
+    w_off: U32,
+    w_stride: U32,
+    dx_off: U32,
+    acc_dx: U32,
+    active_off: U32,
+    use_active: U32
+  ) -> Bool
+    ps = fast_push_new()
+    if sh == 0
+      ps.u32(m_rows); ps.u32(k_in); ps.u32(n_out); ps.u32(seq_len)
+      ps.u32(dy_off); ps.u32(w_off); ps.u32(dx_off); ps.u32(acc_dx)
+      ps.u32(active_off); ps.u32(use_active)
+      return @op_lin_bwdx_t_scr.dispatch(ctx, &ps, div_ceil_u32(k_in, 16), div_ceil_u32(m_rows, 16))
+    end
+    ps.u32(m_rows); ps.u32(k_in); ps.u32(n_out); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(dy_off); ps.u32(w_off); ps.u32(w_stride)
+    ps.u32(dx_off); ps.u32(acc_dx); ps.u32(active_off); ps.u32(use_active)
+    @op_lin_bwdx_scr.dispatch(ctx, &ps, div_ceil_u32(m_rows * k_in, 64))
+  end
+
+  # Helper: record one batched Transformer block forward inside an open command buffer.
+  priv def record_block_fwd(
+    ctx: Ptr[VkComputeCtx],
+    x_off: U32,
+    y_off: U32,
+    blk_param_off: U32,
+    act_base: U32,
+    ao: ActOffsets,
+    batch: U32,
+    seq_len: U32,
+    active_off: U32,
+    use_active: U32,
+    use_drop: Bool,
+    drop_slot: U32
+  ) -> Bool
+    n_bc = batch * @n_cells
+    m_rows = n_bc * seq_len
+    d = @dim
+    f = @ffn_dim
+    h = @heads
+    hd = d / h
+    td_elems = m_rows * d
+    tf_elems = m_rows * f
+    w_stride = @block_len
+    sh = @sharing_mode
+    w = @grid_width
+    c = @n_cells
+    if @is_looped
+      sh = 0
+      w = 1
+      c = 1
+    end
+
+    ps = fast_push_new()
+    # 1. RMSNorm 1: x -> x1_hat, n1_out, ir1
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(x_off); ps.u32(blk_param_off + @boff.norm1.to_u32); ps.u32(w_stride)
+    ps.u32(act_base + ao.o_x1_hat); ps.u32(act_base + ao.o_n1_out); ps.u32(act_base + ao.o_ir1)
+    ps.u32(1); ps.u32(active_off); ps.u32(use_active); ps.f32(@norm_eps)
+    if !@op_rms_fwd.dispatch(ctx, &ps, div_ceil_u32(m_rows, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 2. Q, K, V projections (independent, 16x16 LDS-tiled when sh==0)
+    n1_off = act_base + ao.o_n1_out
+    q_off = act_base + ao.o_q
+    k_off = act_base + ao.o_k
+    v_off = act_base + ao.o_v
+
+    if !self.dispatch_lin_fwd_act(ctx, m_rows, d, d, c, seq_len, sh, w, n1_off, blk_param_off + @boff.wq.to_u32, w_stride, 0, q_off, 0, active_off, use_active)
+      return false
+    end
+    if !self.dispatch_lin_fwd_act(ctx, m_rows, d, d, c, seq_len, sh, w, n1_off, blk_param_off + @boff.wk.to_u32, w_stride, 0, k_off, 0, active_off, use_active)
+      return false
+    end
+    if !self.dispatch_lin_fwd_act(ctx, m_rows, d, d, c, seq_len, sh, w, n1_off, blk_param_off + @boff.wv.to_u32, w_stride, 0, v_off, 0, active_off, use_active)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 3. RoPE on Q and K (concurrent before one barrier!)
+    rope_elems = n_bc * seq_len * h * (hd / 2)
+    ps.reset()
+    ps.u32(n_bc); ps.u32(seq_len); ps.u32(d); ps.u32(h)
+    ps.u32(q_off); ps.u32(0); ps.u32(active_off); ps.u32(use_active); ps.f32(@rope_base)
+    if !@op_rope_act.dispatch(ctx, &ps, div_ceil_u32(rope_elems, 64))
+      return false
+    end
+
+    ps.reset()
+    ps.u32(n_bc); ps.u32(seq_len); ps.u32(d); ps.u32(h)
+    ps.u32(k_off); ps.u32(0); ps.u32(active_off); ps.u32(use_active); ps.f32(@rope_base)
+    if !@op_rope_act.dispatch(ctx, &ps, div_ceil_u32(rope_elems, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 4. Causal attention
+    attn_rows = n_bc * h * seq_len
+    scale = (1.0 / sqrt_f64(hd.to_f64)).to_f32
+    ps.reset()
+    ps.u32(n_bc); ps.u32(seq_len); ps.u32(d); ps.u32(h)
+    ps.u32(q_off); ps.u32(k_off); ps.u32(v_off)
+    ps.u32(act_base + ao.o_probs); ps.u32(act_base + ao.o_ctx)
+    ps.u32(active_off); ps.u32(use_active); ps.f32(scale)
+    if !@op_attn_fwd.dispatch(ctx, &ps, div_ceil_u32(attn_rows, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 5. Wo projection (+ optional per-cell dropout) + residual x -> h1
+    h1_off = act_base + ao.o_h1
+    step_salt = (@step_count.to_u32 + 1) * 1664525 + 1013904223
+    salt_attn = step_salt ^ (drop_slot * 2654435761 + 17)
+    salt_mlp = step_salt ^ (drop_slot * 2654435761 + 97)
+    inv_keep = (1.0 / (1.0 - @dropout.to_f64)).to_f32
+
+    if use_drop
+      if !self.dispatch_lin_fwd_act(ctx, m_rows, d, d, c, seq_len, sh, w, act_base + ao.o_ctx, blk_param_off + @boff.wo.to_u32, w_stride, 0, h1_off, 0, active_off, use_active)
+        return false
+      end
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      ps.reset()
+      ps.u32(h1_off); ps.u32(td_elems); ps.u32(@drop_seed); ps.u32(salt_attn); ps.f32(@dropout); ps.f32(inv_keep)
+      if !@op_drop_act.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+        return false
+      end
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      ps.reset()
+      ps.u32(h1_off); ps.u32(x_off); ps.u32(h1_off); ps.u32(td_elems); ps.f32(1.0.to_f32); ps.f32(1.0.to_f32)
+      if !@op_axpby_act.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+        return false
+      end
+    else
+      if !self.dispatch_lin_fwd_act(ctx, m_rows, d, d, c, seq_len, sh, w, act_base + ao.o_ctx, blk_param_off + @boff.wo.to_u32, w_stride, x_off, h1_off, 1, active_off, use_active)
+        return false
+      end
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 6. RMSNorm 2: h1 -> x2_hat, n2_out, ir2
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(h1_off); ps.u32(blk_param_off + @boff.norm2.to_u32); ps.u32(w_stride)
+    ps.u32(act_base + ao.o_x2_hat); ps.u32(act_base + ao.o_n2_out); ps.u32(act_base + ao.o_ir2)
+    ps.u32(1); ps.u32(active_off); ps.u32(use_active); ps.f32(@norm_eps)
+    if !@op_rms_fwd.dispatch(ctx, &ps, div_ceil_u32(m_rows, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 7. W1 projection -> ffn_pre
+    ffn_pre_off = act_base + ao.o_ffn_pre
+    ffn_act_off = act_base + ao.o_ffn_act
+    if !self.dispatch_lin_fwd_act(ctx, m_rows, d, f, c, seq_len, sh, w, act_base + ao.o_n2_out, blk_param_off + @boff.w1.to_u32, w_stride, 0, ffn_pre_off, 0, active_off, use_active)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 8. GELU: ffn_pre -> ffn_act
+    ps.reset()
+    ps.u32(ffn_pre_off); ps.u32(ffn_act_off); ps.u32(tf_elems)
+    if !@op_gelu_fwd.dispatch(ctx, &ps, div_ceil_u32(tf_elems, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 9. W2 projection (+ optional per-cell dropout) + residual h1 -> y_out
+    if use_drop
+      if !self.dispatch_lin_fwd_act(ctx, m_rows, f, d, c, seq_len, sh, w, ffn_act_off, blk_param_off + @boff.w2.to_u32, w_stride, 0, y_off, 0, active_off, use_active)
+        return false
+      end
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      ps.reset()
+      ps.u32(y_off); ps.u32(td_elems); ps.u32(@drop_seed); ps.u32(salt_mlp); ps.f32(@dropout); ps.f32(inv_keep)
+      if !@op_drop_act.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+        return false
+      end
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      ps.reset()
+      ps.u32(y_off); ps.u32(h1_off); ps.u32(y_off); ps.u32(td_elems); ps.f32(1.0.to_f32); ps.f32(1.0.to_f32)
+      if !@op_axpby_act.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+        return false
+      end
+    else
+      if !self.dispatch_lin_fwd_act(ctx, m_rows, f, d, c, seq_len, sh, w, ffn_act_off, blk_param_off + @boff.w2.to_u32, w_stride, h1_off, y_off, 1, active_off, use_active)
+        return false
+      end
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+    true
+  end
+
+  # Helper: record one batched Transformer block backward.
+  # Reads dy_off (in scratch), writes dx_off (in scratch; overwrites), accumulates param grads.
+  priv def record_block_bwd(
+    ctx: Ptr[VkComputeCtx],
+    dy_off: U32,
+    dx_off: U32,
+    blk_param_off: U32,
+    act_base: U32,
+    ao: ActOffsets,
+    so: ScratchOffsets,
+    batch: U32,
+    seq_len: U32,
+    active_off: U32,
+    use_active: U32,
+    use_drop: Bool,
+    drop_slot: U32
+  ) -> Bool
+    n_bc = batch * @n_cells
+    m_rows = n_bc * seq_len
+    d = @dim
+    f = @ffn_dim
+    h = @heads
+    hd = d / h
+    td_elems = m_rows * d
+    tf_elems = m_rows * f
+    w_stride = @block_len
+    sh = @sharing_mode
+    w = @grid_width
+    c = @n_cells
+    nb = @n_blocks
+    if @is_looped
+      sh = 0
+      w = 1
+      c = 1
+      nb = 1
+    end
+
+    ps = fast_push_new()
+    step_salt = (@step_count.to_u32 + 1) * 1664525 + 1013904223
+    salt_attn = step_salt ^ (drop_slot * 2654435761 + 17)
+    salt_mlp = step_salt ^ (drop_slot * 2654435761 + 97)
+    inv_keep = (1.0 / (1.0 - @dropout.to_f64)).to_f32
+
+    # 1. Copy dy -> d_h1 (second residual) + W2 backward (with optional matching dropout mask)
+    ps.reset()
+    ps.u32(dy_off); ps.u32(0); ps.u32(so.d_h1); ps.u32(td_elems); ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+    if !@op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+      return false
+    end
+
+    w2_dy_off = dy_off
+    if use_drop
+      ps.reset()
+      ps.u32(dy_off); ps.u32(0); ps.u32(so.d_n1); ps.u32(td_elems); ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+      if !@op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+        return false
+      end
+      _ = vkc_cmd_compute_barrier(ctx)
+      ps.reset()
+      ps.u32(so.d_n1); ps.u32(td_elems); ps.u32(@drop_seed); ps.u32(salt_mlp); ps.f32(@dropout); ps.f32(inv_keep)
+      if !@op_drop_scr.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+        return false
+      end
+      _ = vkc_cmd_compute_barrier(ctx)
+      w2_dy_off = so.d_n1
+    end
+
+    if !self.dispatch_lin_bwdx_scr(ctx, m_rows, f, d, c, seq_len, sh, w, w2_dy_off, blk_param_off + @boff.w2.to_u32, w_stride, so.d_ffn_act, 0, active_off, use_active)
+      return false
+    end
+
+    ps.reset()
+    ps.u32(m_rows); ps.u32(f); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(act_base + ao.o_ffn_act); ps.u32(w2_dy_off); ps.u32(blk_param_off + @boff.w2.to_u32); ps.u32(w_stride)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_lin_bwdw_act.dispatch(ctx, &ps, f * d, nb)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 2. GELU backward -> d_ffn_pre
+    ps.reset()
+    ps.u32(act_base + ao.o_ffn_pre); ps.u32(so.d_ffn_act); ps.u32(so.d_ffn_pre); ps.u32(tf_elems)
+    if !@op_gelu_bwd.dispatch(ctx, &ps, div_ceil_u32(tf_elems, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 3. W1 backward: d_n2 = d_ffn_pre @ W1^T; dW1 += n2_out^T @ d_ffn_pre
+    if !self.dispatch_lin_bwdx_scr(ctx, m_rows, d, f, c, seq_len, sh, w, so.d_ffn_pre, blk_param_off + @boff.w1.to_u32, w_stride, so.d_n2, 0, active_off, use_active)
+      return false
+    end
+
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(f); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(act_base + ao.o_n2_out); ps.u32(so.d_ffn_pre); ps.u32(blk_param_off + @boff.w1.to_u32); ps.u32(w_stride)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_lin_bwdw_act.dispatch(ctx, &ps, d * f, nb)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 4. RMSNorm 2 backward -> accumulates into d_h1 and d_norm2
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(act_base + ao.o_x2_hat); ps.u32(blk_param_off + @boff.norm2.to_u32); ps.u32(w_stride)
+    ps.u32(act_base + ao.o_ir2); ps.u32(so.d_n2); ps.u32(so.d_h1)
+    ps.u32(1); ps.u32(1); ps.u32(active_off); ps.u32(use_active)
+    if !@op_rms_bwdx.dispatch(ctx, &ps, div_ceil_u32(m_rows, 64))
+      return false
+    end
+
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(act_base + ao.o_x2_hat); ps.u32(so.d_n2); ps.u32(blk_param_off + @boff.norm2.to_u32); ps.u32(w_stride)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_rms_bwdg.dispatch(ctx, &ps, d, nb)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 5. First residual: dx = d_h1; Wo backward (with optional matching dropout mask) -> d_ctx, dWo
+    ps.reset()
+    ps.u32(so.d_h1); ps.u32(0); ps.u32(dx_off); ps.u32(td_elems); ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+    if !@op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+      return false
+    end
+
+    wo_dy_off = so.d_h1
+    if use_drop
+      ps.reset()
+      ps.u32(so.d_h1); ps.u32(0); ps.u32(so.d_n1); ps.u32(td_elems); ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+      if !@op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+        return false
+      end
+      _ = vkc_cmd_compute_barrier(ctx)
+      ps.reset()
+      ps.u32(so.d_n1); ps.u32(td_elems); ps.u32(@drop_seed); ps.u32(salt_attn); ps.f32(@dropout); ps.f32(inv_keep)
+      if !@op_drop_scr.dispatch(ctx, &ps, div_ceil_u32(td_elems, 64))
+        return false
+      end
+      _ = vkc_cmd_compute_barrier(ctx)
+      wo_dy_off = so.d_n1
+    end
+
+    if !self.dispatch_lin_bwdx_scr(ctx, m_rows, d, d, c, seq_len, sh, w, wo_dy_off, blk_param_off + @boff.wo.to_u32, w_stride, so.d_ctx, 0, active_off, use_active)
+      return false
+    end
+
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(act_base + ao.o_ctx); ps.u32(wo_dy_off); ps.u32(blk_param_off + @boff.wo.to_u32); ps.u32(w_stride)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_lin_bwdw_act.dispatch(ctx, &ps, d * d, nb)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 6. Causal attention backward part 1 -> d_sc, d_q
+    attn_rows = n_bc * h * seq_len
+    scale = (1.0 / sqrt_f64(hd.to_f64)).to_f32
+    ps.reset()
+    ps.u32(n_bc); ps.u32(seq_len); ps.u32(d); ps.u32(h)
+    ps.u32(act_base + ao.o_k); ps.u32(act_base + ao.o_v); ps.u32(act_base + ao.o_probs)
+    ps.u32(so.d_ctx); ps.u32(so.d_sc); ps.u32(so.d_q)
+    ps.u32(active_off); ps.u32(use_active); ps.f32(scale)
+    if !@op_attn_bwdq.dispatch(ctx, &ps, div_ceil_u32(attn_rows, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 7. Causal attention backward part 2 -> d_k, d_v
+    ps.reset()
+    ps.u32(n_bc); ps.u32(seq_len); ps.u32(d); ps.u32(h)
+    ps.u32(act_base + ao.o_q); ps.u32(act_base + ao.o_probs)
+    ps.u32(so.d_ctx); ps.u32(so.d_sc); ps.u32(so.d_k); ps.u32(so.d_v)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_attn_bwdkv.dispatch(ctx, &ps, div_ceil_u32(attn_rows, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 8. Inverse RoPE on d_q and d_k
+    rope_elems = n_bc * seq_len * h * (hd / 2)
+    ps.reset()
+    ps.u32(n_bc); ps.u32(seq_len); ps.u32(d); ps.u32(h)
+    ps.u32(so.d_q); ps.u32(1); ps.u32(active_off); ps.u32(use_active); ps.f32(@rope_base)
+    if !@op_rope_scr.dispatch(ctx, &ps, div_ceil_u32(rope_elems, 64))
+      return false
+    end
+
+    ps.reset()
+    ps.u32(n_bc); ps.u32(seq_len); ps.u32(d); ps.u32(h)
+    ps.u32(so.d_k); ps.u32(1); ps.u32(active_off); ps.u32(use_active); ps.f32(@rope_base)
+    if !@op_rope_scr.dispatch(ctx, &ps, div_ceil_u32(rope_elems, 64))
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 9. Q, K, V linear backward -> d_n1 (sequential accumulate), dWq, dWk, dWv (parallel)
+    n1_off = act_base + ao.o_n1_out
+    if !self.dispatch_lin_bwdx_scr(ctx, m_rows, d, d, c, seq_len, sh, w, so.d_q, blk_param_off + @boff.wq.to_u32, w_stride, so.d_n1, 0, active_off, use_active)
+      return false
+    end
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(n1_off); ps.u32(so.d_q); ps.u32(blk_param_off + @boff.wq.to_u32); ps.u32(w_stride)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_lin_bwdw_act.dispatch(ctx, &ps, d * d, nb)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    if !self.dispatch_lin_bwdx_scr(ctx, m_rows, d, d, c, seq_len, sh, w, so.d_k, blk_param_off + @boff.wk.to_u32, w_stride, so.d_n1, 1, active_off, use_active)
+      return false
+    end
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(n1_off); ps.u32(so.d_k); ps.u32(blk_param_off + @boff.wk.to_u32); ps.u32(w_stride)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_lin_bwdw_act.dispatch(ctx, &ps, d * d, nb)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    if !self.dispatch_lin_bwdx_scr(ctx, m_rows, d, d, c, seq_len, sh, w, so.d_v, blk_param_off + @boff.wv.to_u32, w_stride, so.d_n1, 1, active_off, use_active)
+      return false
+    end
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(n1_off); ps.u32(so.d_v); ps.u32(blk_param_off + @boff.wv.to_u32); ps.u32(w_stride)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_lin_bwdw_act.dispatch(ctx, &ps, d * d, nb)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # 10. RMSNorm 1 backward -> accumulates into dx_off and d_norm1
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(act_base + ao.o_x1_hat); ps.u32(blk_param_off + @boff.norm1.to_u32); ps.u32(w_stride)
+    ps.u32(act_base + ao.o_ir1); ps.u32(so.d_n1); ps.u32(dx_off)
+    ps.u32(1); ps.u32(1); ps.u32(active_off); ps.u32(use_active)
+    if !@op_rms_bwdx.dispatch(ctx, &ps, div_ceil_u32(m_rows, 64))
+      return false
+    end
+
+    ps.reset()
+    ps.u32(m_rows); ps.u32(d); ps.u32(c); ps.u32(seq_len); ps.u32(sh); ps.u32(w)
+    ps.u32(act_base + ao.o_x1_hat); ps.u32(so.d_n1); ps.u32(blk_param_off + @boff.norm1.to_u32); ps.u32(w_stride)
+    ps.u32(active_off); ps.u32(use_active)
+    if !@op_rms_bwdg.dispatch(ctx, &ps, d, nb)
+      return false
+    end
+    _ = vkc_cmd_compute_barrier(ctx)
+    true
+  end
+
+  # Run forward + loss + backward (+ optional AdamW step) on the already-uploaded batch in io_*.
+  # Single Vulkan command buffer submission!
+  def run_batch_step(
+    batch: U32,
+    seq_len: U32,
+    n_passes: U32,
+    do_backward: Bool,
+    do_opt_step: Bool
+  ) -> StepResult
+    ao = compute_act_offsets(
+      batch, @n_cells, @block_layers, seq_len, @dim, @heads, @ffn_dim,
+      @n_edges, @rank, n_passes, !do_backward
+    )
+    so = compute_scratch_offsets(
+      batch, @n_cells, seq_len, @dim, @heads, @ffn_dim, @output_dim, @n_edges, @rank
+    )
+    if ao.total_floats > @acts_cap or (do_backward and so.total_floats > @scratch_cap)
+      return StepResult.new(nan_f64(), nan_f64())
+    end
+
+    ctx = @gctx.raw_ctx()
+    if !vkc_cmd_begin(ctx)
+      return StepResult.new(nan_f64(), nan_f64())
+    end
+
+    ps = fast_push_new()
+    bt = batch * seq_len
+    btd = bt * @dim
+    bct = batch * @n_cells * seq_len
+    bctd = bct * @dim
+    bto = bt * @output_dim
+
+    if do_backward
+      ps.reset(); ps.u32(0); ps.u32(@total_params)
+      _ = @op_zero_grads.dispatch(ctx, &ps, div_ceil_u32(@total_params, 64))
+    end
+
+    # Input embedding: E(x) = x @ W_in + b_in -> acts[e_in]
+    ps.reset()
+    ps.u32(bt); ps.u32(@input_dim); ps.u32(@dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+    ps.u32(0); ps.u32(@in_proj_off); ps.u32(0); ps.u32(0); ps.u32(ao.e_in); ps.u32(0); ps.u32(0); ps.u32(0)
+    _ = @op_lin_fwd_in.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+
+    # Zero H^0
+    ps.reset(); ps.u32(ao.h_states); ps.u32(bctd)
+    _ = @op_zero_acts.dispatch(ctx, &ps, div_ceil_u32(bctd, 64))
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # Add input embedding bias: acts[e_in] += params[in_bias_off]
+    ps.reset()
+    ps.u32(bt); ps.u32(@dim); ps.u32(ao.e_in); ps.u32(@in_bias_off)
+    _ = @op_bias_add_act.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    use_drop = do_backward and @dropout > 0.0.to_f32
+
+    # Forward passes
+    p: U32 = 0
+    while p < n_passes
+      h_prev_slot = p
+      h_next_slot = p + 1
+      if !do_backward
+        h_prev_slot = p & 1
+        h_next_slot = (p + 1) & 1
+      end
+      h_prev_off = ao.h_states + h_prev_slot * ao.h_stride
+      h_next_off = ao.h_states + h_next_slot * ao.h_stride
+
+      if !@is_looped
+        u_slot = p
+        act_slot = p
+        z_slot = p
+        ir_slot = p
+        if !do_backward
+          u_slot = 0
+          act_slot = 0
+          z_slot = 0
+          ir_slot = 0
+        end
+        u_off = ao.u_states + u_slot * ao.u_stride
+        z_off = ao.z_rank + z_slot * ao.z_rank_stride
+        ir_off = ao.unit_ir + ir_slot * ao.unit_ir_stride
+        act_base = ao.block_acts + act_slot * ao.block_act_stride
+        active_off = act_slot * batch * @n_cells
+
+        # Channel copy forward (16x16 LDS-tiled for subspace)
+        if @channel_kind == 0
+          ps.reset()
+          ps.u32(batch); ps.u32(@n_cells); ps.u32(@grid_width); ps.u32(seq_len); ps.u32(@dim)
+          ps.u32(h_prev_off); ps.u32(ao.e_in); ps.u32(@copy_off); ps.u32(u_off)
+          _ = @op_ch_copy_fwd_t.dispatch(ctx, &ps, div_ceil_u32(seq_len * @dim, 16), div_ceil_u32(@n_cells, 16), batch)
+        else
+          ps.reset()
+          ps.u32(batch); ps.u32(@n_cells); ps.u32(@grid_width); ps.u32(seq_len); ps.u32(@dim)
+          ps.u32(h_prev_off); ps.u32(ao.e_in); ps.u32(@copy_off); ps.u32(u_off); ps.u32(@channel_kind)
+          _ = @op_ch_copy_fwd.dispatch(ctx, &ps, div_ceil_u32(bctd, 64))
+        end
+        _ = vkc_cmd_compute_barrier(ctx)
+
+        # Channel rank-r correction
+        if @n_edges > 0 and @rank > 0
+          z_elems = batch * @n_edges * seq_len * @rank
+          ps.reset()
+          ps.u32(batch); ps.u32(@n_cells); ps.u32(seq_len); ps.u32(@dim); ps.u32(@rank); ps.u32(@n_edges)
+          ps.u32(h_prev_off); ps.u32(@rank_v_off); ps.u32(z_off)
+          _ = @op_ch_rz_fwd.dispatch(ctx, &ps, div_ceil_u32(z_elems, 64))
+          _ = vkc_cmd_compute_barrier(ctx)
+
+          ps.reset()
+          ps.u32(batch); ps.u32(@n_cells); ps.u32(seq_len); ps.u32(@dim); ps.u32(@rank); ps.u32(@n_edges)
+          ps.u32(z_off); ps.u32(@rank_u_off); ps.u32(u_off)
+          _ = @op_ch_ru_fwd.dispatch(ctx, &ps, div_ceil_u32(bctd, 64))
+          _ = vkc_cmd_compute_barrier(ctx)
+        end
+
+        # Active mask (zero-state guard)
+        guard_u: U32 = 0
+        if @zero_state_guard
+          guard_u = 1
+        end
+        ps.reset()
+        ps.u32(u_off); ps.u32(active_off); ps.u32(seq_len * @dim); ps.u32(guard_u)
+        _ = @op_check_act.dispatch(ctx, &ps, batch * @n_cells)
+        _ = vkc_cmd_compute_barrier(ctx)
+
+        # Transformer block forward for all B * C cells
+        _ = self.record_block_fwd(
+          ctx, u_off, ao.block_out_tmp, @blocks_off, act_base, ao, batch, seq_len, active_off, 1, use_drop, p
+        )
+
+        # Unit-RMS rescaling -> h_next
+        ps.reset()
+        ps.u32(bct); ps.u32(@dim); ps.u32(@n_cells); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+        ps.u32(ao.block_out_tmp); ps.u32(0); ps.u32(0)
+        ps.u32(h_next_off); ps.u32(0); ps.u32(ir_off)
+        ps.u32(0); ps.u32(active_off); ps.u32(1); ps.f32(@norm_eps)
+        _ = @op_rms_fwd.dispatch(ctx, &ps, div_ceil_u32(bct, 64))
+        _ = vkc_cmd_compute_barrier(ctx)
+      else
+        # Looped Transformer pass p:
+        # s0 = h_prev + e_in (if inject_input), then L stacked blocks, then optional unit_rms.
+        s0_slot: U32 = 0
+        if do_backward
+          s0_slot = p * @block_layers
+        end
+        s0_off = ao.u_states + s0_slot * ao.u_stride
+        if @inject_input
+          ps.reset()
+          ps.u32(h_prev_off); ps.u32(ao.e_in); ps.u32(s0_off); ps.u32(btd)
+          ps.f32(1.0.to_f32); ps.f32(1.0.to_f32)
+          _ = @op_axpby_act.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+        elsif p == 0
+          ps.reset()
+          ps.u32(ao.e_in); ps.u32(0); ps.u32(s0_off); ps.u32(btd)
+          ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+          _ = @op_axpby_act.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+        else
+          ps.reset()
+          ps.u32(h_prev_off); ps.u32(0); ps.u32(s0_off); ps.u32(btd)
+          ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+          _ = @op_axpby_act.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+        end
+        _ = vkc_cmd_compute_barrier(ctx)
+
+        l: U32 = 0
+        while l < @block_layers
+          cur_in_off = s0_off
+          if do_backward
+            cur_in_off = ao.u_states + (p * @block_layers + l) * ao.u_stride
+          else
+            cur_in_off = ao.u_states + (l & 1) * ao.u_stride
+          end
+          cur_out_off = ao.block_out_tmp
+          if l + 1 < @block_layers
+            if do_backward
+              cur_out_off = ao.u_states + (p * @block_layers + l + 1) * ao.u_stride
+            else
+              cur_out_off = ao.u_states + ((l + 1) & 1) * ao.u_stride
+            end
+          elsif !@unit_rms
+            cur_out_off = h_next_off
+          end
+          act_slot: U32 = 0
+          if do_backward
+            act_slot = p * @block_layers + l
+          end
+          act_base = ao.block_acts + act_slot * ao.block_act_stride
+          blk_p_off = @blocks_off + l * @block_len
+          _ = self.record_block_fwd(
+            ctx, cur_in_off, cur_out_off, blk_p_off, act_base, ao, batch, seq_len, 0, 0, use_drop, p * @block_layers + l
+          )
+          l += 1
+        end
+
+        if @unit_rms
+          ir_slot: U32 = 0
+          if do_backward
+            ir_slot = p
+          end
+          ir_off = ao.unit_ir + ir_slot * ao.unit_ir_stride
+          ps.reset()
+          ps.u32(bt); ps.u32(@dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+          ps.u32(ao.block_out_tmp); ps.u32(0); ps.u32(0)
+          ps.u32(h_next_off); ps.u32(0); ps.u32(ir_off)
+          ps.u32(0); ps.u32(0); ps.u32(0); ps.f32(@norm_eps)
+          _ = @op_rms_fwd.dispatch(ctx, &ps, div_ceil_u32(bt, 64))
+          _ = vkc_cmd_compute_barrier(ctx)
+        end
+      end
+      p += 1
+    end
+
+    # Readout
+    h_final_slot = n_passes
+    if !do_backward
+      h_final_slot = n_passes & 1
+    end
+    h_final_off = ao.h_states + h_final_slot * ao.h_stride
+    readout_in_off = h_final_off
+    if !@is_looped
+      top_start = (@grid_layers - 1) * @grid_width
+      ps.reset()
+      ps.u32(batch); ps.u32(@n_cells); ps.u32(@grid_width); ps.u32(top_start)
+      ps.u32(seq_len); ps.u32(@dim); ps.u32(h_final_off); ps.u32(ao.top_mean)
+      _ = @op_top_fwd.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+      _ = vkc_cmd_compute_barrier(ctx)
+      readout_in_off = ao.top_mean
+    end
+
+    # Final RMSNorm
+    ps.reset()
+    ps.u32(bt); ps.u32(@dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+    ps.u32(readout_in_off); ps.u32(@final_norm_off); ps.u32(0)
+    ps.u32(ao.top_hat); ps.u32(ao.top_normed); ps.u32(ao.final_ir)
+    ps.u32(1); ps.u32(0); ps.u32(0); ps.f32(@norm_eps)
+    _ = @op_rms_fwd.dispatch(ctx, &ps, div_ceil_u32(bt, 64))
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # Output projection -> io_logits_buf[0..bto-1]
+    ps.reset()
+    ps.u32(bt); ps.u32(@dim); ps.u32(@output_dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+    ps.u32(ao.top_normed); ps.u32(@out_proj_off); ps.u32(0); ps.u32(0); ps.u32(0); ps.u32(0); ps.u32(0); ps.u32(0)
+    _ = @op_lin_fwd_out.dispatch(ctx, &ps, div_ceil_u32(bto, 64))
+    _ = vkc_cmd_compute_barrier(ctx)
+
+    # Masked BCE loss + d_logits (if backward or loss requested)
+    if do_backward
+      inv_b = (1.0 / batch.to_f64).to_f32
+      ps.reset()
+      ps.u32(batch); ps.u32(seq_len); ps.u32(@output_dim); ps.u32(0); ps.u32(so.d_logits); ps.u32(so.loss_elems); ps.f32(inv_b)
+      _ = @op_bce.dispatch(ctx, &ps, div_ceil_u32(bto, 64))
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      # Reduce batch loss into io_stats[1]
+      ps.reset(); ps.u32(so.loss_elems); ps.u32(so.partials); ps.u32(bto); ps.u32(0)
+      _ = @op_red_loss1.dispatch(ctx, &ps, 64)
+      _ = vkc_cmd_compute_barrier(ctx)
+      ps.reset(); ps.u32(so.partials); ps.u32(1); ps.u32(64); ps.u32(0)
+      _ = @op_red_loss2.dispatch(ctx, &ps, 1)
+
+      # Output head backward
+      ps.reset()
+      ps.u32(bt); ps.u32(@dim); ps.u32(@output_dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+      ps.u32(so.d_logits); ps.u32(@out_proj_off); ps.u32(0); ps.u32(so.d_top_normed); ps.u32(0); ps.u32(0); ps.u32(0)
+      _ = @op_lin_bwdx_scr.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+
+      ps.reset()
+      ps.u32(bt); ps.u32(@dim); ps.u32(@output_dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+      ps.u32(ao.top_normed); ps.u32(so.d_logits); ps.u32(@out_proj_off); ps.u32(0); ps.u32(0); ps.u32(0)
+      _ = @op_lin_bwdw_act.dispatch(ctx, &ps, @dim * @output_dim, 1)
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      # Final RMSNorm backward -> d_top_mean (for NNT) or d_h_cur (for Looped)
+      rmsb_dst = so.d_top_mean
+      if @is_looped
+        rmsb_dst = so.d_h_cur
+      end
+      ps.reset()
+      ps.u32(bt); ps.u32(@dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+      ps.u32(ao.top_hat); ps.u32(@final_norm_off); ps.u32(0)
+      ps.u32(ao.final_ir); ps.u32(so.d_top_normed); ps.u32(rmsb_dst)
+      ps.u32(1); ps.u32(0); ps.u32(0); ps.u32(0)
+      _ = @op_rms_bwdx.dispatch(ctx, &ps, div_ceil_u32(bt, 64))
+
+      ps.reset()
+      ps.u32(bt); ps.u32(@dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+      ps.u32(ao.top_hat); ps.u32(so.d_top_normed); ps.u32(@final_norm_off); ps.u32(0); ps.u32(0); ps.u32(0)
+      _ = @op_rms_bwdg.dispatch(ctx, &ps, @dim, 1)
+
+      # Zero d_e_in
+      ps.reset(); ps.u32(so.d_e_in); ps.u32(btd)
+      _ = @op_zero_scr.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      if !@is_looped
+        top_start = (@grid_layers - 1) * @grid_width
+        ps.reset()
+        ps.u32(batch); ps.u32(@n_cells); ps.u32(@grid_width); ps.u32(top_start)
+        ps.u32(seq_len); ps.u32(@dim); ps.u32(so.d_top_mean); ps.u32(so.d_h_cur)
+        _ = @op_top_bwd.dispatch(ctx, &ps, div_ceil_u32(bctd, 64))
+        _ = vkc_cmd_compute_barrier(ctx)
+      end
+
+      # BPTT backwards through passes p = n_passes - 1 .. 0
+      pi = n_passes.to_i64 - 1
+      while pi >= 0
+        pp = pi.to_u32
+        if !@is_looped
+          h_prev_off = ao.h_states + pp * ao.h_stride
+          h_next_off = ao.h_states + (pp + 1) * ao.h_stride
+          ir_off = ao.unit_ir + pp * ao.unit_ir_stride
+          act_base = ao.block_acts + pp * ao.block_act_stride
+          active_off = pp * batch * @n_cells
+          z_off = ao.z_rank + pp * ao.z_rank_stride
+
+          # Unit-RMS backward: d_h_cur -> d_block_out
+          ps.reset()
+          ps.u32(bct); ps.u32(@dim); ps.u32(@n_cells); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+          ps.u32(h_next_off); ps.u32(0); ps.u32(0)
+          ps.u32(ir_off); ps.u32(so.d_h_cur); ps.u32(so.d_block_out)
+          ps.u32(0); ps.u32(0); ps.u32(active_off); ps.u32(1)
+          _ = @op_rms_bwdx.dispatch(ctx, &ps, div_ceil_u32(bct, 64))
+          _ = vkc_cmd_compute_barrier(ctx)
+
+          # Transformer block backward: d_block_out -> d_u
+          _ = self.record_block_bwd(
+            ctx, so.d_block_out, so.d_u, @blocks_off, act_base, ao, so, batch, seq_len, active_off, 1, use_drop, pp
+          )
+
+          # Channel backward
+          if @n_edges > 0 and @rank > 0
+            z_elems = batch * @n_edges * seq_len * @rank
+            ps.reset()
+            ps.u32(batch); ps.u32(@n_cells); ps.u32(seq_len); ps.u32(@dim); ps.u32(@rank); ps.u32(@n_edges)
+            ps.u32(so.d_u); ps.u32(@rank_u_off); ps.u32(so.dz_rank)
+            _ = @op_ch_rdz_bwd.dispatch(ctx, &ps, div_ceil_u32(z_elems, 64))
+            _ = vkc_cmd_compute_barrier(ctx)
+          end
+
+          # d_h_prev, d_e_in, d_copy, d_vu can all run in parallel!
+          if @channel_kind == 0
+            ps.reset()
+            ps.u32(batch); ps.u32(@n_cells); ps.u32(seq_len); ps.u32(@dim)
+            ps.u32(@rank); ps.u32(@n_edges); ps.u32(so.d_u); ps.u32(@copy_off); ps.u32(@rank_v_off)
+            ps.u32(so.dz_rank); ps.u32(so.d_h_prev)
+            _ = @op_ch_bwd_h_t.dispatch(ctx, &ps, div_ceil_u32(seq_len * @dim, 16), div_ceil_u32(@n_cells, 16), batch)
+          else
+            ps.reset()
+            ps.u32(batch); ps.u32(@n_cells); ps.u32(@grid_width); ps.u32(seq_len); ps.u32(@dim)
+            ps.u32(@rank); ps.u32(@n_edges); ps.u32(so.d_u); ps.u32(@copy_off); ps.u32(@rank_v_off)
+            ps.u32(so.dz_rank); ps.u32(so.d_h_prev); ps.u32(@channel_kind)
+            _ = @op_ch_bwd_h.dispatch(ctx, &ps, div_ceil_u32(bctd, 64))
+          end
+
+          ps.reset()
+          ps.u32(batch); ps.u32(@n_cells); ps.u32(@grid_width); ps.u32(seq_len); ps.u32(@dim)
+          ps.u32(so.d_u); ps.u32(so.d_e_in)
+          _ = @op_ch_bwd_ein.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+
+          ps.reset()
+          ps.u32(batch); ps.u32(@n_cells); ps.u32(@grid_width); ps.u32(seq_len); ps.u32(@dim)
+          ps.u32(h_prev_off); ps.u32(so.d_u); ps.u32(@copy_off); ps.u32(@channel_kind)
+          _ = @op_ch_bwd_a.dispatch(ctx, &ps, @n_cells * @n_cells)
+
+          if @n_edges > 0 and @rank > 0
+            ps.reset()
+            ps.u32(batch); ps.u32(@n_cells); ps.u32(seq_len); ps.u32(@dim); ps.u32(@rank); ps.u32(@n_edges)
+            ps.u32(h_prev_off); ps.u32(so.d_u); ps.u32(z_off); ps.u32(so.dz_rank)
+            ps.u32(@rank_v_off); ps.u32(@rank_u_off)
+            _ = @op_ch_bwd_vu.dispatch(ctx, &ps, @n_edges * @dim * @rank)
+          end
+          _ = vkc_cmd_compute_barrier(ctx)
+
+          # d_h_cur = d_h_prev
+          ps.reset()
+          ps.u32(so.d_h_prev); ps.u32(0); ps.u32(so.d_h_cur); ps.u32(bctd); ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+          _ = @op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(bctd, 64))
+          _ = vkc_cmd_compute_barrier(ctx)
+        else
+          # Looped Transformer backward pass pp
+          if @unit_rms
+            h_next_off = ao.h_states + (pp + 1) * ao.h_stride
+            ir_off = ao.unit_ir + pp * ao.unit_ir_stride
+            ps.reset()
+            ps.u32(bt); ps.u32(@dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+            ps.u32(h_next_off); ps.u32(0); ps.u32(0)
+            ps.u32(ir_off); ps.u32(so.d_h_cur); ps.u32(so.d_block_out)
+            ps.u32(0); ps.u32(0); ps.u32(0); ps.u32(0)
+            _ = @op_rms_bwdx.dispatch(ctx, &ps, div_ceil_u32(bt, 64))
+            _ = vkc_cmd_compute_barrier(ctx)
+          else
+            ps.reset()
+            ps.u32(so.d_h_cur); ps.u32(0); ps.u32(so.d_block_out); ps.u32(btd); ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+            _ = @op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+            _ = vkc_cmd_compute_barrier(ctx)
+          end
+
+          li = @block_layers.to_i64 - 1
+          while li >= 0
+            ll = li.to_u32
+            act_base = ao.block_acts + (pp * @block_layers + ll) * ao.block_act_stride
+            blk_p_off = @blocks_off + ll * @block_len
+            _ = self.record_block_bwd(
+              ctx, so.d_block_out, so.d_u, blk_p_off, act_base, ao, so, batch, seq_len, 0, 0, use_drop, pp * @block_layers + ll
+            )
+            ps.reset()
+            ps.u32(so.d_u); ps.u32(0); ps.u32(so.d_block_out); ps.u32(btd); ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+            _ = @op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+            _ = vkc_cmd_compute_barrier(ctx)
+            li -= 1
+          end
+
+          if @inject_input
+            ps.reset()
+            ps.u32(so.d_block_out); ps.u32(so.d_e_in); ps.u32(so.d_e_in); ps.u32(btd)
+            ps.f32(1.0.to_f32); ps.f32(1.0.to_f32)
+            _ = @op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+            ps.reset()
+            ps.u32(so.d_block_out); ps.u32(0); ps.u32(so.d_h_cur); ps.u32(btd)
+            ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+            _ = @op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+          elsif pp == 0
+            ps.reset()
+            ps.u32(so.d_block_out); ps.u32(so.d_e_in); ps.u32(so.d_e_in); ps.u32(btd)
+            ps.f32(1.0.to_f32); ps.f32(1.0.to_f32)
+            _ = @op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+          else
+            ps.reset()
+            ps.u32(so.d_block_out); ps.u32(0); ps.u32(so.d_h_cur); ps.u32(btd)
+            ps.f32(1.0.to_f32); ps.f32(0.0.to_f32)
+            _ = @op_axpby_scr.dispatch(ctx, &ps, div_ceil_u32(btd, 64))
+          end
+          _ = vkc_cmd_compute_barrier(ctx)
+        end
+        pi -= 1
+      end
+
+      # Input projection weight & bias gradient: dW_in += x^T @ d_e_in, db_in += sum(d_e_in)
+      ps.reset()
+      ps.u32(bt); ps.u32(@input_dim); ps.u32(@dim); ps.u32(1); ps.u32(seq_len); ps.u32(0); ps.u32(1)
+      ps.u32(0); ps.u32(so.d_e_in); ps.u32(@in_proj_off); ps.u32(0); ps.u32(0); ps.u32(0)
+      _ = @op_lin_bwdw_in.dispatch(ctx, &ps, @input_dim * @dim, 1)
+
+      ps.reset()
+      ps.u32(bt); ps.u32(@dim); ps.u32(so.d_e_in); ps.u32(@in_bias_off)
+      _ = @op_bias_bwd_scr.dispatch(ctx, &ps, @dim)
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      # Global L2 gradient norm squared -> io_stats[0]
+      ps.reset(); ps.u32(0); ps.u32(so.partials); ps.u32(@total_params); ps.u32(1)
+      _ = @op_red_gn1.dispatch(ctx, &ps, 64)
+      _ = vkc_cmd_compute_barrier(ctx)
+      ps.reset(); ps.u32(so.partials); ps.u32(0); ps.u32(64); ps.u32(0)
+      _ = @op_red_gn2.dispatch(ctx, &ps, 1)
+      _ = vkc_cmd_compute_barrier(ctx)
+
+      # Optional GPU-resident AdamW step
+      if do_opt_step
+        @step_count += 1
+        bc1 = 1.0 - pow_f64(@beta1, @step_count.to_f64)
+        bc2 = 1.0 - pow_f64(@beta2, @step_count.to_f64)
+        decay_f = 1.0 - @lr * @weight_decay
+        ps.reset()
+        ps.u32(@total_params)
+        ps.f32(@lr.to_f32)
+        ps.f32(@beta1.to_f32)
+        ps.f32(@beta2.to_f32)
+        ps.f32(@opt_eps.to_f32)
+        ps.f32(decay_f.to_f32)
+        ps.f32(@max_grad_norm.to_f32)
+        ps.f32((1.0 / bc1).to_f32)
+        ps.f32((1.0 / bc2).to_f32)
+        _ = @op_adamw.dispatch(ctx, &ps, div_ceil_u32(@total_params, 64))
+      end
+    end
+
+    if !vkc_cmd_end_and_submit(ctx)
+      return StepResult.new(nan_f64(), nan_f64())
+    end
+
+    if do_backward
+      _ = @io_stats_buf.download_f32_into(@h_stats.data)
+      gn = sqrt_f64(@h_stats.at(0).to_f64)
+      if do_opt_step
+        gn = @h_stats.at(2).to_f64
+      end
+      return StepResult.new(@h_stats.at(1).to_f64, gn)
+    end
+    StepResult.new(0.0, 0.0)
+  end
+
+  # Generate a fresh batch of `batch` episodes of length `n_items` on CPU, upload, and run 1 GPU step.
+  def train_step(
+    task: TaskKind,
+    n_items: Usize,
+    n_passes: Usize,
+    batch: Usize,
+    data_gen: Ptr[Rng]
+  ) -> StepResult
+    seq_len = task_seq_len(task, n_items)
+    ep = episode_alloc(seq_len, @input_dim.to_usize, @output_dim.to_usize)
+    defer ep.free()
+
+    b: Usize = 0
+    while b < batch
+      fill_episode(task, &ep, n_items, data_gen)
+      x_base = b * seq_len * @input_dim.to_usize
+      t_base = b * seq_len * @output_dim.to_usize
+      m_base = b * seq_len
+      copy_f32(@h_x.ptr_at(x_base), ep.x.ptr_at(0), seq_len * @input_dim.to_usize)
+      copy_f32(@h_tgt.ptr_at(t_base), ep.targets.ptr_at(0), seq_len * @output_dim.to_usize)
+      n_bits: Usize = 0
+      t: Usize = 0
+      while t < seq_len
+        if ep.mask[t] != 0
+          @h_mask[m_base + t] = 1
+          n_bits += @output_dim.to_usize
+        else
+          @h_mask[m_base + t] = 0
+        end
+        t += 1
+      end
+      inv_b = 0.0.to_f32
+      if n_bits > 0
+        inv_b = (1.0 / n_bits.to_f64).to_f32
+      end
+      @h_inv.set(b, inv_b)
+      b += 1
+    end
+
+    x_cnt = batch * seq_len * @input_dim.to_usize
+    t_cnt = batch * seq_len * @output_dim.to_usize
+    m_cnt = batch * seq_len
+    _ = @io_x_buf.upload_raw(bitcast[Ptr[U8]](@h_x.ptr_at(0)), (x_cnt * 4).to_u64, 0)
+    _ = @io_tgt_buf.upload_raw(bitcast[Ptr[U8]](@h_tgt.ptr_at(0)), (t_cnt * 4).to_u64, 0)
+    _ = @io_mask_buf.upload_raw(bitcast[Ptr[U8]](@h_mask.ptr), (m_cnt * 4).to_u64, 0)
+    _ = @io_inv_buf.upload_raw(bitcast[Ptr[U8]](@h_inv.ptr_at(0)), (batch * 4).to_u64, 0)
+
+    self.run_batch_step(batch.to_u32, seq_len.to_u32, n_passes.to_u32, true, true)
+  end
+
+  # Evaluate on GPU in eval_only (1-pass-slot ping-pong) mode, automatically chunking batch size
+  # so arbitrary held-out lengths N (even much longer than training length!) fit cleanly in VRAM.
+  def eval_task(
+    task: TaskKind,
+    n_items: Usize,
+    n_passes: Usize,
+    n_episodes: Usize,
+    seed_val: U64
+  ) -> EvalResult
+    seq_len = task_seq_len(task, n_items)
+    # Determine maximum chunk batch size that fits in acts_cap and io buffers.
+    chunk_b = @max_batch.to_usize
+    if chunk_b > n_episodes
+      chunk_b = n_episodes
+    end
+    while chunk_b > 1
+      ao = compute_act_offsets(
+        chunk_b.to_u32, @n_cells, @block_layers, seq_len.to_u32, @dim, @heads, @ffn_dim,
+        @n_edges, @rank, n_passes.to_u32, true
+      )
+      x_need = (chunk_b * seq_len * @input_dim.to_usize).to_u32
+      t_need = (chunk_b * seq_len * @output_dim.to_usize).to_u32
+      m_need = (chunk_b * seq_len).to_u32
+      a_need = (chunk_b * @n_cells.to_usize).to_u32
+      if ao.total_floats <= @acts_cap and x_need <= @io_x_cap and t_need <= @io_tgt_cap and m_need <= @io_mask_cap and a_need <= @active_cap
+        break
+      end
+      chunk_b = chunk_b / 2
+    end
+
+    gen = rng_seed(seed_val)
+    ep = episode_alloc(seq_len, @input_dim.to_usize, @output_dim.to_usize)
+    defer ep.free()
+
+    # Keep CPU copies of targets/masks per chunk to score exact bit/seq accuracy + BCE loss.
+    chunk_tgts = buf_f32_alloc(chunk_b * seq_len * @output_dim.to_usize)
+    chunk_masks = Heap.alloc_slice[U8](chunk_b * seq_len)
+    defer chunk_tgts.free()
+    defer Heap.free_slice(chunk_masks)
+
+    loss_sum = 0.0
+    correct_bits: Usize = 0
+    total_bits: Usize = 0
+    seq_ok: Usize = 0
+    done: Usize = 0
+    while done < n_episodes
+      cur_b = n_episodes - done
+      if cur_b > chunk_b
+        cur_b = chunk_b
+      end
+      b: Usize = 0
+      while b < cur_b
+        fill_episode(task, &ep, n_items, &gen)
+        copy_f32(@h_x.ptr_at(b * seq_len * @input_dim.to_usize), ep.x.ptr_at(0), seq_len * @input_dim.to_usize)
+        copy_f32(chunk_tgts.ptr_at(b * seq_len * @output_dim.to_usize), ep.targets.ptr_at(0), seq_len * @output_dim.to_usize)
+        t: Usize = 0
+        while t < seq_len
+          chunk_masks[b * seq_len + t] = ep.mask[t]
+          t += 1
+        end
+        b += 1
+      end
+
+      x_cnt = cur_b * seq_len * @input_dim.to_usize
+      l_cnt = cur_b * seq_len * @output_dim.to_usize
+      _ = @io_x_buf.upload_raw(bitcast[Ptr[U8]](@h_x.ptr_at(0)), (x_cnt * 4).to_u64, 0)
+      _ = self.run_batch_step(cur_b.to_u32, seq_len.to_u32, n_passes.to_u32, false, false)
+      _ = @io_logits_buf.download_raw(bitcast[Ptr[U8]](@h_logits.ptr_at(0)), (l_cnt * 4).to_u64, 0)
+
+      b = 0
+      while b < cur_b
+        l_ptr = @h_logits.ptr_at(b * seq_len * @output_dim.to_usize)
+        t_ptr = chunk_tgts.ptr_at(b * seq_len * @output_dim.to_usize)
+        m_ptr = &chunk_masks.ptr[b * seq_len]
+        # Compute episode BCE loss & accuracy
+        ep_bits: Usize = 0
+        ep_loss = 0.0
+        t: Usize = 0
+        while t < seq_len
+          if m_ptr[t] != 0
+            o: Usize = 0
+            while o < @output_dim.to_usize
+              idx = t * @output_dim.to_usize + o
+              ep_loss += bce_with_logits_f64(l_ptr[idx].to_f64, t_ptr[idx].to_f64)
+              ep_bits += 1
+              o += 1
+            end
+          end
+          t += 1
+        end
+        if ep_bits > 0
+          loss_sum += ep_loss / ep_bits.to_f64
+        end
+        st = eval_episode_bits(l_ptr, t_ptr, m_ptr, seq_len, @output_dim.to_usize)
+        correct_bits += st.correct_bits
+        total_bits += st.total_bits
+        if st.all_correct
+          seq_ok += 1
+        end
+        b += 1
+      end
+      done += cur_b
+    end
+
+    mean_loss = loss_sum / n_episodes.to_f64
+    bit_acc = 0.0
+    if total_bits > 0
+      bit_acc = correct_bits.to_f64 / total_bits.to_f64
+    end
+    seq_acc = seq_ok.to_f64 / n_episodes.to_f64
+    EvalResult.new(mean_loss, bit_acc, seq_acc, correct_bits, total_bits, seq_ok, n_episodes)
+  end
+
+  def destroy() -> Void
+    if !@alive
+      return
+    end
+    ctx = @gctx.raw_ctx()
+    @op_zero_grads.free(ctx)
+    @op_zero_acts.free(ctx)
+    @op_zero_scr.free(ctx)
+    @op_axpby_act.free(ctx)
+    @op_axpby_scr.free(ctx)
+    @op_check_act.free(ctx)
+    @op_lin_fwd_in.free(ctx)
+    @op_lin_fwd_act.free(ctx)
+    @op_lin_fwd_out.free(ctx)
+    @op_lin_bwdx_scr.free(ctx)
+    @op_lin_bwdw_in.free(ctx)
+    @op_lin_bwdw_act.free(ctx)
+    @op_rms_fwd.free(ctx)
+    @op_rms_bwdx.free(ctx)
+    @op_rms_bwdg.free(ctx)
+    @op_rope_act.free(ctx)
+    @op_rope_scr.free(ctx)
+    @op_attn_fwd.free(ctx)
+    @op_attn_bwdq.free(ctx)
+    @op_attn_bwdkv.free(ctx)
+    @op_gelu_fwd.free(ctx)
+    @op_gelu_bwd.free(ctx)
+    @op_ch_copy_fwd.free(ctx)
+    @op_ch_rz_fwd.free(ctx)
+    @op_ch_ru_fwd.free(ctx)
+    @op_ch_rdz_bwd.free(ctx)
+    @op_ch_bwd_h.free(ctx)
+    @op_ch_bwd_ein.free(ctx)
+    @op_ch_bwd_a.free(ctx)
+    @op_ch_bwd_vu.free(ctx)
+    @op_top_fwd.free(ctx)
+    @op_top_bwd.free(ctx)
+    @op_bce.free(ctx)
+    @op_red_loss1.free(ctx)
+    @op_red_loss2.free(ctx)
+    @op_red_gn1.free(ctx)
+    @op_red_gn2.free(ctx)
+    @op_adamw.free(ctx)
+    @op_bias_add_act.free(ctx)
+    @op_bias_bwd_scr.free(ctx)
+    @op_drop_act.free(ctx)
+    @op_drop_scr.free(ctx)
+    @op_lin_fwd_t_act.free(ctx)
+    @op_lin_bwdx_t_scr.free(ctx)
+    @op_ch_copy_fwd_t.free(ctx)
+    @op_ch_bwd_h_t.free(ctx)
+
+    @params_buf.destroy()
+    @grads_buf.destroy()
+    @opt_m_buf.destroy()
+    @opt_v_buf.destroy()
+    @acts_buf.destroy()
+    @scratch_buf.destroy()
+    @active_buf.destroy()
+    @edge_src_buf.destroy()
+    @edge_dst_buf.destroy()
+    @dst_csr_off_buf.destroy()
+    @dst_csr_idx_buf.destroy()
+    @src_csr_off_buf.destroy()
+    @src_csr_idx_buf.destroy()
+    @io_x_buf.destroy()
+    @io_tgt_buf.destroy()
+    @io_mask_buf.destroy()
+    @io_inv_buf.destroy()
+    @io_logits_buf.destroy()
+    @io_stats_buf.destroy()
+
+    @h_x.free()
+    @h_tgt.free()
+    Heap.free_slice(@h_mask)
+    @h_inv.free()
+    @h_logits.free()
+    @h_stats.free()
+    @alive = false
+  end
+end
+
+# Build CSR adjacency arrays for incoming (dst) and outgoing (src) rank-r edges.
+priv def build_csr_u32(
+  n_cells: Usize,
+  n_edges: Usize,
+  keys: Slice[Usize],
+  out_off: Ptr[Array[U32]],
+  out_idx: Ptr[Array[U32]]
+) -> Void
+  counts = Array[U32].new()
+  c: Usize = 0
+  while c < n_cells
+    counts.push(0)
+    c += 1
+  end
+  e: Usize = 0
+  while e < n_edges
+    k = keys[e]
+    counts[k] = counts[k] + 1
+    e += 1
+  end
+
+  offs = Array[U32].new()
+  cur: U32 = 0
+  c = 0
+  while c < n_cells
+    offs.push(cur)
+    cur += counts[c]
+    c += 1
+  end
+  offs.push(cur)
+
+  idxs = Array[U32].new()
+  total = max_usize(n_edges, 1)
+  i: Usize = 0
+  while i < total
+    idxs.push(0)
+    i += 1
+  end
+  cursor = Array[U32].new()
+  c = 0
+  while c < n_cells
+    cursor.push(offs[c])
+    c += 1
+  end
+  e = 0
+  while e < n_edges
+    k = keys[e]
+    pos = cursor[k].to_usize
+    idxs[pos] = e.to_u32
+    cursor[k] = cursor[k] + 1
+    e += 1
+  end
+  out_off.* = offs
+  out_idx.* = idxs
+end
+
+# Internal constructor shared by NNT and Looped Transformer GPU trainers.
+priv def gpu_trainer_create_common(
+  gctx: GpuContext,
+  is_looped: Bool,
+  n_cells: U32,
+  grid_layers: U32,
+  grid_width: U32,
+  block_layers: U32,
+  n_blocks: U32,
+  dim: U32,
+  heads: U32,
+  ffn_dim: U32,
+  rank: U32,
+  graph_opt: Ptr[ChannelGraph]?,
+  input_dim: U32,
+  output_dim: U32,
+  sharing_mode: U32,
+  channel_kind: U32,
+  zero_state_guard: Bool,
+  inject_input: Bool,
+  unit_rms: Bool,
+  rope_base: F32,
+  norm_eps: F32,
+  total_params: U32,
+  in_proj_off: U32,
+  in_bias_off: U32,
+  blocks_off: U32,
+  block_len: U32,
+  copy_off: U32,
+  rank_v_off: U32,
+  rank_u_off: U32,
+  final_norm_off: U32,
+  out_proj_off: U32,
+  boff: BlockOffsets,
+  init_params: Slice[F32],
+  max_batch: U32,
+  max_train_seq: U32,
+  max_eval_seq: U32,
+  max_passes: U32,
+  lr: F64,
+  wd: F64,
+  max_grad_norm: F64,
+  dropout: F32,
+  drop_seed: U32
+) -> GpuTrainer?
+  n_edges: U32 = 0
+  if graph_opt != nil
+    g: Ptr[ChannelGraph] = graph_opt
+    n_edges = g.n_edges.to_u32
+  end
+
+  # Compute arena sizes covering both full training AND 1-pass-slot eval at max_eval_seq.
+  train_ao = compute_act_offsets(
+    max_batch, n_cells, block_layers, max_train_seq, dim, heads, ffn_dim,
+    n_edges, rank, max_passes, false
+  )
+  eval_ao = compute_act_offsets(
+    1, n_cells, block_layers, max_eval_seq, dim, heads, ffn_dim,
+    n_edges, rank, 1, true
+  )
+  acts_cap = train_ao.total_floats
+  if eval_ao.total_floats > acts_cap
+    acts_cap = eval_ao.total_floats
+  end
+  if acts_cap < 64
+    acts_cap = 64
+  end
+
+  train_so = compute_scratch_offsets(
+    max_batch, n_cells, max_train_seq, dim, heads, ffn_dim, output_dim, n_edges, rank
+  )
+  scratch_cap = train_so.total_floats
+  if scratch_cap < 64
+    scratch_cap = 64
+  end
+
+  active_cap = max_passes * max_batch * n_cells
+  if active_cap < max_batch * n_cells
+    active_cap = max_batch * n_cells
+  end
+  if active_cap < 16
+    active_cap = 16
+  end
+
+  io_seq = max_train_seq
+  if max_eval_seq > io_seq
+    io_seq = max_eval_seq
+  end
+  io_x_cap = max_batch * io_seq * input_dim
+  io_tgt_cap = max_batch * io_seq * output_dim
+  io_mask_cap = max_batch * io_seq
+
+  dev = gctx.dev
+  max_range = dev.info().max_storage_buffer_range.to_u64
+  if max_range > 0 and ((acts_cap.to_u64 * 4) > max_range or (scratch_cap.to_u64 * 4) > max_range)
+    return nil
+  end
+  params_b = dev.create_storage_buffer((total_params.to_u64 * 4), false)
+  grads_b = dev.create_storage_buffer((total_params.to_u64 * 4), false)
+  opt_m_b = dev.create_storage_buffer((total_params.to_u64 * 4), false)
+  opt_v_b = dev.create_storage_buffer((total_params.to_u64 * 4), false)
+  acts_b = dev.create_storage_buffer((acts_cap.to_u64 * 4), false)
+  scratch_b = dev.create_storage_buffer((scratch_cap.to_u64 * 4), false)
+  active_b = dev.create_storage_buffer((active_cap.to_u64 * 4), false)
+
+  # Build CSR edge arrays (at least 1 element so Vulkan buffer creation is always valid)
+  edge_src_arr = Array[U32].new()
+  edge_dst_arr = Array[U32].new()
+  dst_off_arr = Array[U32].new()
+  dst_idx_arr = Array[U32].new()
+  src_off_arr = Array[U32].new()
+  src_idx_arr = Array[U32].new()
+
+  if graph_opt != nil and n_edges > 0
+    g: Ptr[ChannelGraph] = graph_opt
+    e: Usize = 0
+    while e < g.n_edges
+      edge_src_arr.push(g.src[e].to_u32)
+      edge_dst_arr.push(g.dst[e].to_u32)
+      e += 1
+    end
+    build_csr_u32(n_cells.to_usize, g.n_edges, g.dst, &dst_off_arr, &dst_idx_arr)
+    build_csr_u32(n_cells.to_usize, g.n_edges, g.src, &src_off_arr, &src_idx_arr)
+  else
+    edge_src_arr.push(0)
+    edge_dst_arr.push(0)
+    c: U32 = 0
+    while c <= n_cells
+      dst_off_arr.push(0)
+      src_off_arr.push(0)
+      c += 1
+    end
+    dst_idx_arr.push(0)
+    src_idx_arr.push(0)
+  end
+
+  edge_src_b = dev.create_buffer_u32(edge_src_arr.as_slice, false)
+  edge_dst_b = dev.create_buffer_u32(edge_dst_arr.as_slice, false)
+  dst_csr_off_b = dev.create_buffer_u32(dst_off_arr.as_slice, false)
+  dst_csr_idx_b = dev.create_buffer_u32(dst_idx_arr.as_slice, false)
+  src_csr_off_b = dev.create_buffer_u32(src_off_arr.as_slice, false)
+  src_csr_idx_b = dev.create_buffer_u32(src_idx_arr.as_slice, false)
+
+  io_x_b = dev.create_storage_buffer((io_x_cap.to_u64 * 4), true)
+  io_tgt_b = dev.create_storage_buffer((io_tgt_cap.to_u64 * 4), true)
+  io_mask_b = dev.create_storage_buffer((io_mask_cap.to_u64 * 4), true)
+  io_inv_b = dev.create_storage_buffer((max_batch.to_u64 * 4), true)
+  io_logits_b = dev.create_storage_buffer((io_tgt_cap.to_u64 * 4), true)
+  io_stats_b = dev.create_storage_buffer(32, true)
+
+  if params_b == nil or grads_b == nil or opt_m_b == nil or opt_v_b == nil or \
+     acts_b == nil or scratch_b == nil or active_b == nil or edge_src_b == nil or \
+     edge_dst_b == nil or dst_csr_off_b == nil or dst_csr_idx_b == nil or \
+     src_csr_off_b == nil or src_csr_idx_b == nil or io_x_b == nil or \
+     io_tgt_b == nil or io_mask_b == nil or io_inv_b == nil or \
+     io_logits_b == nil or io_stats_b == nil
+    return nil
+  end
+
+  # Upload initial parameters and zero AdamW moments.
+  _ = params_b.upload_f32(init_params)
+  zeros = buf_f32_alloc(total_params.to_usize)
+  defer zeros.free()
+  _ = opt_m_b.upload_f32(zeros.data)
+  _ = opt_v_b.upload_f32(zeros.data)
+  _ = grads_b.upload_f32(zeros.data)
+
+  # Pre-bind static descriptor sets (zero per-step descriptor overhead!).
+  ctx = gctx.raw_ctx()
+  op_zero_grads = bind_op(ctx, gctx.p_zero, [grads_b].as_slice)
+  op_zero_acts = bind_op(ctx, gctx.p_zero, [acts_b].as_slice)
+  op_zero_scr = bind_op(ctx, gctx.p_zero, [scratch_b].as_slice)
+  op_axpby_act = bind_op(ctx, gctx.p_axpby, [acts_b, acts_b, acts_b].as_slice)
+  op_axpby_scr = bind_op(ctx, gctx.p_axpby, [scratch_b, scratch_b, scratch_b].as_slice)
+  op_check_act = bind_op(ctx, gctx.p_check_act, [acts_b, active_b].as_slice)
+
+  op_lin_fwd_in = bind_op(ctx, gctx.p_lin_fwd, [io_x_b, params_b, acts_b, acts_b, active_b].as_slice)
+  op_lin_fwd_act = bind_op(ctx, gctx.p_lin_fwd, [acts_b, params_b, acts_b, acts_b, active_b].as_slice)
+  op_lin_fwd_out = bind_op(ctx, gctx.p_lin_fwd, [acts_b, params_b, acts_b, io_logits_b, active_b].as_slice)
+  op_lin_bwdx_scr = bind_op(ctx, gctx.p_lin_bwdx, [scratch_b, params_b, scratch_b, active_b].as_slice)
+  op_lin_bwdw_in = bind_op(ctx, gctx.p_lin_bwdw, [io_x_b, scratch_b, grads_b, active_b].as_slice)
+  op_lin_bwdw_act = bind_op(ctx, gctx.p_lin_bwdw, [acts_b, scratch_b, grads_b, active_b].as_slice)
+
+  op_rms_fwd = bind_op(ctx, gctx.p_rms_fwd, [acts_b, params_b, acts_b, acts_b, acts_b, active_b].as_slice)
+  op_rms_bwdx = bind_op(ctx, gctx.p_rms_bwdx, [acts_b, params_b, acts_b, scratch_b, scratch_b, active_b].as_slice)
+  op_rms_bwdg = bind_op(ctx, gctx.p_rms_bwdg, [acts_b, scratch_b, grads_b, active_b].as_slice)
+
+  op_rope_act = bind_op(ctx, gctx.p_rope, [acts_b, active_b].as_slice)
+  op_rope_scr = bind_op(ctx, gctx.p_rope, [scratch_b, active_b].as_slice)
+
+  op_attn_fwd = bind_op(ctx, gctx.p_attn_fwd, [acts_b, acts_b, acts_b, acts_b, acts_b, active_b].as_slice)
+  op_attn_bwdq = bind_op(ctx, gctx.p_attn_bwdq, [acts_b, acts_b, acts_b, scratch_b, scratch_b, scratch_b, active_b].as_slice)
+  op_attn_bwdkv = bind_op(ctx, gctx.p_attn_bwdkv, [acts_b, acts_b, scratch_b, scratch_b, scratch_b, scratch_b, active_b].as_slice)
+
+  op_gelu_fwd = bind_op(ctx, gctx.p_gelu_fwd, [acts_b, acts_b].as_slice)
+  op_gelu_bwd = bind_op(ctx, gctx.p_gelu_bwd, [acts_b, scratch_b, scratch_b].as_slice)
+
+  op_ch_copy_fwd = bind_op(ctx, gctx.p_ch_copy_fwd, [acts_b, acts_b, params_b, acts_b].as_slice)
+  op_ch_rz_fwd = bind_op(ctx, gctx.p_ch_rz_fwd, [acts_b, params_b, edge_src_b, acts_b].as_slice)
+  op_ch_ru_fwd = bind_op(ctx, gctx.p_ch_ru_fwd, [acts_b, params_b, dst_csr_off_b, dst_csr_idx_b, acts_b].as_slice)
+  op_ch_rdz_bwd = bind_op(ctx, gctx.p_ch_rdz_bwd, [scratch_b, params_b, edge_dst_b, scratch_b].as_slice)
+  op_ch_bwd_h = bind_op(ctx, gctx.p_ch_bwd_h, [scratch_b, params_b, scratch_b, src_csr_off_b, src_csr_idx_b, scratch_b].as_slice)
+  op_ch_bwd_ein = bind_op(ctx, gctx.p_ch_bwd_ein, [scratch_b, scratch_b].as_slice)
+  op_ch_bwd_a = bind_op(ctx, gctx.p_ch_bwd_a, [acts_b, scratch_b, grads_b].as_slice)
+  op_ch_bwd_vu = bind_op(ctx, gctx.p_ch_bwd_vu, [acts_b, scratch_b, acts_b, scratch_b, edge_src_b, edge_dst_b, grads_b].as_slice)
+
+  op_top_fwd = bind_op(ctx, gctx.p_top_fwd, [acts_b, acts_b].as_slice)
+  op_top_bwd = bind_op(ctx, gctx.p_top_bwd, [scratch_b, scratch_b].as_slice)
+
+  op_bce = bind_op(ctx, gctx.p_bce, [io_logits_b, io_tgt_b, io_mask_b, io_inv_b, scratch_b, scratch_b].as_slice)
+  op_red_loss1 = bind_op(ctx, gctx.p_reduce, [scratch_b, scratch_b].as_slice)
+  op_red_loss2 = bind_op(ctx, gctx.p_reduce, [scratch_b, io_stats_b].as_slice)
+  op_red_gn1 = bind_op(ctx, gctx.p_reduce, [grads_b, scratch_b].as_slice)
+  op_red_gn2 = bind_op(ctx, gctx.p_reduce, [scratch_b, io_stats_b].as_slice)
+  op_adamw = bind_op(ctx, gctx.p_adamw, [params_b, grads_b, opt_m_b, opt_v_b, io_stats_b].as_slice)
+  op_bias_add_act = bind_op(ctx, gctx.p_bias_add, [acts_b, params_b].as_slice)
+  op_bias_bwd_scr = bind_op(ctx, gctx.p_bias_bwd, [scratch_b, grads_b].as_slice)
+  op_drop_act = bind_op(ctx, gctx.p_dropout, [acts_b].as_slice)
+  op_drop_scr = bind_op(ctx, gctx.p_dropout, [scratch_b].as_slice)
+  op_lin_fwd_t_act = bind_op(ctx, gctx.p_lin_fwd_t, [acts_b, params_b, acts_b, acts_b, active_b].as_slice)
+  op_lin_bwdx_t_scr = bind_op(ctx, gctx.p_lin_bwdx_t, [scratch_b, params_b, scratch_b, active_b].as_slice)
+  op_ch_copy_fwd_t = bind_op(ctx, gctx.p_ch_copy_fwd_t, [acts_b, acts_b, params_b, acts_b].as_slice)
+  op_ch_bwd_h_t = bind_op(ctx, gctx.p_ch_bwd_h_t, [scratch_b, params_b, scratch_b, src_csr_off_b, src_csr_idx_b, scratch_b].as_slice)
+
+  h_x = buf_f32_alloc(io_x_cap.to_usize)
+  h_tgt = buf_f32_alloc(io_tgt_cap.to_usize)
+  h_mask = Heap.alloc_slice[U32](max_usize(io_mask_cap.to_usize, 1))
+  mi: Usize = 0
+  while mi < h_mask.len
+    h_mask[mi] = 0
+    mi += 1
+  end
+  h_inv = buf_f32_alloc(max_batch.to_usize)
+  h_logits = buf_f32_alloc(io_tgt_cap.to_usize)
+  h_stats = buf_f32_alloc(8)
+
+  GpuTrainer.new(
+    gctx, is_looped,
+    n_cells, grid_layers, grid_width, block_layers, n_blocks,
+    dim, heads, ffn_dim, rank, n_edges, input_dim, output_dim,
+    sharing_mode, channel_kind, zero_state_guard, inject_input, unit_rms,
+    rope_base, norm_eps,
+    total_params, in_proj_off, in_bias_off, blocks_off, block_len, copy_off, rank_v_off, rank_u_off,
+    final_norm_off, out_proj_off, boff,
+    max_batch, io_seq, max_passes, acts_cap, scratch_cap, active_cap,
+    io_x_cap, io_tgt_cap, io_mask_cap,
+    lr, 0.9, 0.999, 0.00000001, wd, max_grad_norm, dropout, drop_seed,
+    params_b, grads_b, opt_m_b, opt_v_b, acts_b, scratch_b, active_b,
+    edge_src_b, edge_dst_b, dst_csr_off_b, dst_csr_idx_b, src_csr_off_b, src_csr_idx_b,
+    io_x_b, io_tgt_b, io_mask_b, io_inv_b, io_logits_b, io_stats_b,
+    op_zero_grads, op_zero_acts, op_zero_scr, op_axpby_act, op_axpby_scr, op_check_act,
+    op_lin_fwd_in, op_lin_fwd_act, op_lin_fwd_out, op_lin_bwdx_scr, op_lin_bwdw_in, op_lin_bwdw_act,
+    op_rms_fwd, op_rms_bwdx, op_rms_bwdg, op_rope_act, op_rope_scr,
+    op_attn_fwd, op_attn_bwdq, op_attn_bwdkv, op_gelu_fwd, op_gelu_bwd,
+    op_ch_copy_fwd, op_ch_rz_fwd, op_ch_ru_fwd, op_ch_rdz_bwd,
+    op_ch_bwd_h, op_ch_bwd_ein, op_ch_bwd_a, op_ch_bwd_vu,
+    op_top_fwd, op_top_bwd, op_bce, op_red_loss1, op_red_loss2, op_red_gn1, op_red_gn2, op_adamw,
+    op_bias_add_act, op_bias_bwd_scr, op_drop_act, op_drop_scr,
+    op_lin_fwd_t_act, op_lin_bwdx_t_scr, op_ch_copy_fwd_t, op_ch_bwd_h_t,
+    h_x, h_tgt, h_mask, h_inv, h_logits, h_stats
+  )
+end
+
+def gpu_trainer_for_nnt(
+  gctx: GpuContext,
+  model: Ptr[NntModel],
+  max_batch: Usize,
+  max_train_seq: Usize,
+  max_eval_seq: Usize,
+  max_passes: Usize,
+  lr: F64 = 0.001,
+  wd: F64 = 0.0001,
+  max_grad_norm: F64 = 50.0,
+  dropout: F32 = 0.0.to_f32,
+  drop_seed: U32 = 1337
+) -> GpuTrainer?
+  sh: U32 = 0
+  match model.cfg.sharing
+  when BlockSharing.shared
+    sh = 0
+  when BlockSharing.separate
+    sh = 1
+  when BlockSharing.per_layer
+    sh = 2
+  end
+  ck: U32 = 0
+  match model.cfg.channel
+  when ChannelKind.subspace
+    ck = 0
+  when ChannelKind.none
+    ck = 1
+  end
+  gpu_trainer_create_common(
+    gctx, false,
+    model.cfg.n_cells().to_u32, model.cfg.layers.to_u32, model.cfg.width.to_u32, 1,
+    model.layout.n_blocks.to_u32,
+    model.cfg.dim.to_u32, model.cfg.heads.to_u32, model.cfg.ffn_dim.to_u32,
+    model.cfg.rank.to_u32, &model.graph,
+    model.cfg.input_dim.to_u32, model.cfg.output_dim.to_u32,
+    sh, ck, model.cfg.zero_state_guard, true, true,
+    model.cfg.rope_base.to_f32, model.cfg.norm_eps,
+    model.layout.total_params.to_u32,
+    model.layout.in_proj_off.to_u32, model.layout.in_bias_off.to_u32, model.layout.blocks_off.to_u32, model.layout.block_len.to_u32,
+    model.layout.copy_off.to_u32, model.layout.rank_v_off.to_u32, model.layout.rank_u_off.to_u32,
+    model.layout.final_norm_off.to_u32, model.layout.out_proj_off.to_u32,
+    model.block_off,
+    model.params.data,
+    max_batch.to_u32, max_train_seq.to_u32, max_eval_seq.to_u32, max_passes.to_u32,
+    lr, wd, max_grad_norm, dropout, drop_seed
+  )
+end
+
+def gpu_trainer_for_looped(
+  gctx: GpuContext,
+  model: Ptr[LoopedModel],
+  max_batch: Usize,
+  max_train_seq: Usize,
+  max_eval_seq: Usize,
+  max_passes: Usize,
+  lr: F64 = 0.001,
+  wd: F64 = 0.0001,
+  max_grad_norm: F64 = 50.0,
+  dropout: F32 = 0.0.to_f32,
+  drop_seed: U32 = 1337
+) -> GpuTrainer?
+  gpu_trainer_create_common(
+    gctx, true,
+    1, 1, 1, model.cfg.layers.to_u32,
+    model.cfg.layers.to_u32,
+    model.cfg.dim.to_u32, model.cfg.heads.to_u32, model.cfg.ffn_dim.to_u32,
+    0, nil,
+    model.cfg.input_dim.to_u32, model.cfg.output_dim.to_u32,
+    0, 1, false, model.cfg.inject_input, model.cfg.unit_rms,
+    model.cfg.rope_base.to_f32, model.cfg.norm_eps,
+    model.layout.total_params.to_u32,
+    model.layout.in_proj_off.to_u32, model.layout.in_bias_off.to_u32, model.layout.blocks_off.to_u32, model.layout.block_len.to_u32,
+    0, 0, 0,
+    model.layout.final_norm_off.to_u32, model.layout.out_proj_off.to_u32,
+    model.block_off,
+    model.params.data,
+    max_batch.to_u32, max_train_seq.to_u32, max_eval_seq.to_u32, max_passes.to_u32,
+    lr, wd, max_grad_norm, dropout, drop_seed
+  )
+end

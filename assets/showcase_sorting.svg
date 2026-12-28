@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0e17"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="675" fill="url(#bg)"/>
+  <text x="42" y="52" fill="#f8fafc" font-size="28" font-weight="800" letter-spacing="-0.5">hlnnt &#8212; Length Generalization: NNT vs Looped Transformer</text>
+  <text x="42" y="78" fill="#94a3b8" font-size="13.5">Task: sorting  |  Train N=4..16, 10,000 steps (batch 64, drop 0.10), best-dev ckpt  |  Pure H + Vulkan on AMD Radeon RX 7900 XT (RADV NAVI31)</text>
+  <rect x="42" y="96" width="540" height="38" rx="8" fill="#111827" stroke="#1e293b" stroke-width="1"/>
+  <circle cx="62" cy="115" r="6" fill="#22d3ee"/>
+  <text x="76" y="120" fill="#e2e8f0" font-size="13" font-weight="700">NNT (8x8 d=16 shared, P=9..12) &#8212; 50,400 params (858.1s)</text>
+  <rect x="604" y="96" width="554" height="38" rx="8" fill="#111827" stroke="#1e293b" stroke-width="1"/>
+  <circle cx="624" cy="115" r="6" fill="#f97316"/>
+  <text x="638" y="120" fill="#e2e8f0" font-size="13" font-weight="700">LT-12 d=40 (P=9..12) &#8212; 231,840 params (860.9s)</text>
+  <rect x="42.0" y="152.0" width="548.0" height="468.0" rx="12" fill="#11161f" stroke="#232c3d" stroke-width="1.2"/>
+  <text x="64.0" y="184.0" fill="#f3f6fc" font-size="17" font-weight="700">Bit Accuracy vs Sequence Length</text>
+  <line x1="104.0" y1="566.0" x2="562.0" y2="566.0" stroke="#323f56" stroke-width="1"/>
+  <text x="94.0" y="570.0" fill="#8b9bb4" font-size="12" text-anchor="end">0%</text>
+  <line x1="104.0" y1="476.0" x2="562.0" y2="476.0" stroke="#1d2534" stroke-width="1"/>
+  <text x="94.0" y="480.0" fill="#8b9bb4" font-size="12" text-anchor="end">25%</text>
+  <line x1="104.0" y1="386.0" x2="562.0" y2="386.0" stroke="#1d2534" stroke-width="1"/>
+  <text x="94.0" y="390.0" fill="#8b9bb4" font-size="12" text-anchor="end">50%</text>
+  <line x1="104.0" y1="296.0" x2="562.0" y2="296.0" stroke="#1d2534" stroke-width="1"/>
+  <text x="94.0" y="300.0" fill="#8b9bb4" font-size="12" text-anchor="end">75%</text>
+  <line x1="104.0" y1="206.0" x2="562.0" y2="206.0" stroke="#1d2534" stroke-width="1"/>
+  <text x="94.0" y="210.0" fill="#8b9bb4" font-size="12" text-anchor="end">100%</text>
+  <rect x="104.0" y="206.0" width="119.5" height="360.0" fill="#1f3a5f" fill-opacity="0.28"/>
+  <line x1="223.5" y1="206.0" x2="223.5" y2="566.0" stroke="#64748b" stroke-width="1.2" stroke-dasharray="5,5"/>
+  <text x="163.7" y="558.0" fill="#64748b" font-size="10.5" font-weight="600" text-anchor="middle">train</text>
+  <text x="230.5" y="558.0" fill="#94a3b8" font-size="10.5" font-weight="600">OOD &#8594;</text>
+  <line x1="104.0" y1="386.0" x2="562.0" y2="386.0" stroke="#475569" stroke-width="1.2" stroke-dasharray="3,4"/>
+  <text x="110.0" y="400.0" fill="#64748b" font-size="10.5">chance (50%)</text>
+  <line x1="562.0" y1="206.0" x2="562.0" y2="566.0" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <text x="557.0" y="199.0" fill="#38bdf8" fill-opacity="0.85" font-size="10.5" font-weight="600" text-anchor="end">paper test N=50</text>
+  <line x1="104.0" y1="566.0" x2="104.0" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="104.0" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=4</text>
+  <line x1="143.8" y1="566.0" x2="143.8" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="143.8" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=8</text>
+  <line x1="183.7" y1="566.0" x2="183.7" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="183.7" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=12</text>
+  <line x1="223.5" y1="566.0" x2="223.5" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="223.5" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=16</text>
+  <line x1="263.3" y1="566.0" x2="263.3" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="263.3" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=20</text>
+  <line x1="362.9" y1="566.0" x2="362.9" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="362.9" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=30</text>
+  <line x1="462.4" y1="566.0" x2="462.4" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="462.4" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=40</text>
+  <line x1="562.0" y1="566.0" x2="562.0" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="562.0" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=50</text>
+  <path d="M 104.0 225.6 L 143.8 228.7 L 183.7 231.8 L 223.5 236.5 L 263.3 243.7 L 362.9 295.7 L 462.4 316.1 L 562.0 330.5" fill="none" stroke="#f97316" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 104.0 210.5 L 143.8 211.8 L 183.7 211.7 L 223.5 214.2 L 263.3 214.0 L 362.9 222.0 L 462.4 230.2 L 562.0 241.5" fill="none" stroke="#22d3ee" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="104.0" cy="225.6" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="104.0" cy="210.5" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="143.8" cy="228.7" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="143.8" cy="211.8" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="143.8" y="227.8" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="middle">98.4%</text>
+  <text x="143.8" y="244.7" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="middle">93.7%</text>
+  <circle cx="183.7" cy="231.8" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="183.7" cy="211.7" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="223.5" cy="236.5" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="223.5" cy="214.2" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="223.5" y="230.2" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="middle">97.7%</text>
+  <text x="223.5" y="252.5" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="middle">91.5%</text>
+  <circle cx="263.3" cy="243.7" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="263.3" cy="214.0" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="362.9" cy="295.7" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="362.9" cy="222.0" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="362.9" y="238.0" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="middle">95.6%</text>
+  <text x="362.9" y="311.7" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="middle">75.1%</text>
+  <circle cx="462.4" cy="316.1" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="462.4" cy="230.2" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="462.4" y="220.2" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="middle">93.3%</text>
+  <text x="462.4" y="333.1" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="middle">69.4%</text>
+  <circle cx="562.0" cy="330.5" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="562.0" cy="241.5" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="568.0" y="231.5" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="end">90.2%</text>
+  <text x="568.0" y="347.5" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="end">65.4%</text>
+  <text x="333.0" y="606.0" fill="#94a3b8" font-size="12" text-anchor="middle">Held-out sequence length (trained on N=4..16)</text>
+  <text x="60.0" y="386.0" fill="#94a3b8" font-size="12" text-anchor="middle" transform="rotate(-90 60.0 386.0)">Bit Accuracy (%)</text>
+  <rect x="610.0" y="152.0" width="548.0" height="468.0" rx="12" fill="#11161f" stroke="#232c3d" stroke-width="1.2"/>
+  <text x="632.0" y="184.0" fill="#f3f6fc" font-size="17" font-weight="700">Exact Sequence Accuracy vs Length</text>
+  <line x1="672.0" y1="566.0" x2="1130.0" y2="566.0" stroke="#323f56" stroke-width="1"/>
+  <text x="662.0" y="570.0" fill="#8b9bb4" font-size="12" text-anchor="end">0%</text>
+  <line x1="672.0" y1="476.0" x2="1130.0" y2="476.0" stroke="#1d2534" stroke-width="1"/>
+  <text x="662.0" y="480.0" fill="#8b9bb4" font-size="12" text-anchor="end">25%</text>
+  <line x1="672.0" y1="386.0" x2="1130.0" y2="386.0" stroke="#1d2534" stroke-width="1"/>
+  <text x="662.0" y="390.0" fill="#8b9bb4" font-size="12" text-anchor="end">50%</text>
+  <line x1="672.0" y1="296.0" x2="1130.0" y2="296.0" stroke="#1d2534" stroke-width="1"/>
+  <text x="662.0" y="300.0" fill="#8b9bb4" font-size="12" text-anchor="end">75%</text>
+  <line x1="672.0" y1="206.0" x2="1130.0" y2="206.0" stroke="#1d2534" stroke-width="1"/>
+  <text x="662.0" y="210.0" fill="#8b9bb4" font-size="12" text-anchor="end">100%</text>
+  <rect x="672.0" y="206.0" width="119.5" height="360.0" fill="#1f3a5f" fill-opacity="0.28"/>
+  <line x1="791.5" y1="206.0" x2="791.5" y2="566.0" stroke="#64748b" stroke-width="1.2" stroke-dasharray="5,5"/>
+  <text x="731.7" y="558.0" fill="#64748b" font-size="10.5" font-weight="600" text-anchor="middle">train</text>
+  <text x="798.5" y="558.0" fill="#94a3b8" font-size="10.5" font-weight="600">OOD &#8594;</text>
+  <line x1="1130.0" y1="206.0" x2="1130.0" y2="566.0" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <text x="1125.0" y="199.0" fill="#38bdf8" fill-opacity="0.85" font-size="10.5" font-weight="600" text-anchor="end">paper test N=50</text>
+  <line x1="672.0" y1="566.0" x2="672.0" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="672.0" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=4</text>
+  <line x1="711.8" y1="566.0" x2="711.8" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="711.8" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=8</text>
+  <line x1="751.7" y1="566.0" x2="751.7" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="751.7" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=12</text>
+  <line x1="791.5" y1="566.0" x2="791.5" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="791.5" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=16</text>
+  <line x1="831.3" y1="566.0" x2="831.3" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="831.3" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=20</text>
+  <line x1="930.9" y1="566.0" x2="930.9" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="930.9" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=30</text>
+  <line x1="1030.4" y1="566.0" x2="1030.4" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="1030.4" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=40</text>
+  <line x1="1130.0" y1="566.0" x2="1130.0" y2="571.0" stroke="#475569" stroke-width="1"/>
+  <text x="1130.0" y="586.0" fill="#cbd5e1" font-size="12" text-anchor="middle">N=50</text>
+  <path d="M 672.0 354.0 L 711.8 378.2 L 751.7 392.5 L 791.5 411.1 L 831.3 447.9 L 930.9 554.3 L 1030.4 562.5 L 1130.0 563.4" fill="none" stroke="#f97316" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 672.0 244.1 L 711.8 256.2 L 751.7 249.7 L 791.5 272.2 L 831.3 270.0 L 930.9 323.3 L 1030.4 368.7 L 1130.0 413.3" fill="none" stroke="#22d3ee" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="672.0" cy="354.0" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="672.0" cy="244.1" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="711.8" cy="378.2" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="711.8" cy="256.2" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="711.8" y="246.2" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="middle">86.1%</text>
+  <text x="711.8" y="395.2" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="middle">52.2%</text>
+  <circle cx="751.7" cy="392.5" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="751.7" cy="249.7" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="791.5" cy="411.1" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="791.5" cy="272.2" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="791.5" y="262.2" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="middle">81.6%</text>
+  <text x="791.5" y="428.1" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="middle">43.0%</text>
+  <circle cx="831.3" cy="447.9" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="831.3" cy="270.0" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="930.9" cy="554.3" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="930.9" cy="323.3" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="930.9" y="313.3" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="middle">67.4%</text>
+  <text x="930.9" y="544.0" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="middle">3.2%</text>
+  <circle cx="1030.4" cy="562.5" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="1030.4" cy="368.7" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="1030.4" y="358.7" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="middle">54.8%</text>
+  <text x="1030.4" y="544.0" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="middle">1.0%</text>
+  <circle cx="1130.0" cy="563.4" r="4.5" fill="#f97316" stroke="#0b0f17" stroke-width="1.5"/>
+  <circle cx="1130.0" cy="413.3" r="5" fill="#22d3ee" stroke="#0b0f17" stroke-width="1.5"/>
+  <text x="1136.0" y="403.3" fill="#67e8f9" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="700" text-anchor="end">42.4%</text>
+  <text x="1136.0" y="544.0" fill="#fdba74" stroke="#0b0f17" stroke-width="3" paint-order="stroke" font-size="11" font-weight="600" text-anchor="end">0.7%</text>
+  <text x="901.0" y="606.0" fill="#94a3b8" font-size="12" text-anchor="middle">Held-out sequence length (trained on N=4..16)</text>
+  <text x="628.0" y="386.0" fill="#94a3b8" font-size="12" text-anchor="middle" transform="rotate(-90 628.0 386.0)">Exact Match (%)</text>
+  <text x="42" y="648" fill="#64748b" font-size="12">github.com/hlangdev/hlnnt  |  Paper: Hamdi &amp; Sasano (2026)  |  Eval: 832 episodes/length  |  Zero PyTorch/CUDA (pure H + hlgpu SPIR-V)</text>
+</svg>

@@ -1,0 +1,366 @@
+import test
+import math_ops
+import rng
+import tensor
+import config
+import transformer
+import channel
+import nnt
+import looped
+import optim
+import tasks
+import gpu_train
+
+def assert_close_f64(a: F64, b: F64, tol: F64, msg: String) -> Void
+  diff = abs_f64(a - b)
+  denom = max_f64(1.0, max_f64(abs_f64(a), abs_f64(b)))
+  assert(diff <= tol * denom, "#{msg}: gpu=#{a} cpu=#{b} diff=#{diff}")
+end
+
+def check_nnt_gpu_vs_cpu(gctx: GpuContext, cfg: NntConfig, batch: Usize, seq_len: Usize, n_passes: Usize, seed_val: U64, label: String) -> Void
+  model = nnt_model_init(cfg, seed_val)
+  defer model.free()
+  gen = rng_seed(seed_val + 123)
+
+  # Perturb U_ji and off-diagonal copy scalars so all channel paths are active.
+  if model.layout.rank_half_len > 0
+    i: Usize = 0
+    while i < model.layout.rank_half_len
+      model.params.set(model.layout.rank_u_off + i, gen.next_normal_f32(0.15.to_f32))
+      i += 1
+    end
+  end
+  nc = cfg.n_cells()
+  match cfg.channel
+  when ChannelKind.subspace
+    di: Usize = 0
+    while di < nc
+      si: Usize = 0
+      while si < nc
+        idx = model.layout.copy_off + di * nc + si
+        if model.params.at(idx) == 0.0.to_f32
+          model.params.set(idx, gen.next_normal_f32(0.1.to_f32))
+        end
+        si += 1
+      end
+      di += 1
+    end
+  when ChannelKind.none
+    di: Usize = 0
+    while di < nc
+      di += 1
+    end
+  end
+
+  tr_opt = gpu_trainer_for_nnt(gctx, &model, batch, seq_len, seq_len, n_passes, 0.005, 0.0001, 50.0)
+  assert(tr_opt != nil, "#{label} gpu_trainer_for_nnt succeeded")
+  if tr_opt == nil
+    return
+  end
+  tr = tr_opt
+  defer tr.destroy()
+
+  ws = nnt_workspace_alloc(cfg, seq_len, n_passes, 1)
+  defer ws.free()
+
+  # Prepare identical batch on host and GPU.
+  x_all = buf_f32_alloc(batch * seq_len * cfg.input_dim)
+  t_all = buf_f32_alloc(batch * seq_len * cfg.output_dim)
+  m_all = Heap.alloc_slice[U8](batch * seq_len)
+  defer x_all.free()
+  defer t_all.free()
+  defer Heap.free_slice(m_all)
+
+  i: Usize = 0
+  while i < batch * seq_len * cfg.input_dim
+    v = gen.next_normal_f32(0.8.to_f32)
+    x_all.set(i, v)
+    tr.h_x.set(i, v)
+    i += 1
+  end
+  i = 0
+  while i < batch * seq_len * cfg.output_dim
+    v = gen.next_bit()
+    t_all.set(i, v)
+    tr.h_tgt.set(i, v)
+    i += 1
+  end
+  b: Usize = 0
+  while b < batch
+    n_bits: Usize = 0
+    t: Usize = 0
+    while t < seq_len
+      if t >= seq_len / 2
+        m_all[b * seq_len + t] = 1
+        tr.h_mask[b * seq_len + t] = 1
+        n_bits += cfg.output_dim
+      else
+        m_all[b * seq_len + t] = 0
+        tr.h_mask[b * seq_len + t] = 0
+      end
+      t += 1
+    end
+    tr.h_inv.set(b, (1.0 / n_bits.to_f64).to_f32)
+    b += 1
+  end
+
+  # CPU reference forward + backward over batch.
+  model.zero_grad()
+  cpu_logits = buf_f32_alloc(batch * seq_len * cfg.output_dim)
+  defer cpu_logits.free()
+  cpu_loss = 0.0
+  b = 0
+  while b < batch
+    cpu_loss += nnt_fwd_bwd_bce(
+      &model, &ws,
+      x_all.ptr_at(b * seq_len * cfg.input_dim),
+      t_all.ptr_at(b * seq_len * cfg.output_dim),
+      &m_all.ptr[b * seq_len],
+      seq_len, n_passes
+    )
+    copy_f32(cpu_logits.ptr_at(b * seq_len * cfg.output_dim), ws.logits.ptr_at(0), seq_len * cfg.output_dim)
+    b += 1
+  end
+  cpu_loss = cpu_loss / batch.to_f64
+  scale_grads(model.grads.ptr_at(0), model.layout.total_params, (1.0 / batch.to_f64).to_f32)
+
+  # GPU forward + backward (without opt step first so we check exact logits, loss, and grads).
+  _ = tr.io_x_buf.upload_raw(bitcast[Ptr[U8]](tr.h_x.ptr_at(0)), (batch * seq_len * cfg.input_dim * 4).to_u64, 0)
+  _ = tr.io_tgt_buf.upload_raw(bitcast[Ptr[U8]](tr.h_tgt.ptr_at(0)), (batch * seq_len * cfg.output_dim * 4).to_u64, 0)
+  _ = tr.io_mask_buf.upload_raw(bitcast[Ptr[U8]](tr.h_mask.ptr), (batch * seq_len * 4).to_u64, 0)
+  _ = tr.io_inv_buf.upload_raw(bitcast[Ptr[U8]](tr.h_inv.ptr_at(0)), (batch * 4).to_u64, 0)
+
+  res = tr.run_batch_step(batch.to_u32, seq_len.to_u32, n_passes.to_u32, true, false)
+  assert(is_finite_f64(res.loss), "#{label} gpu loss finite")
+  assert_close_f64(res.loss, cpu_loss, 0.0005, "#{label} loss")
+
+  gpu_logits = buf_f32_alloc(batch * seq_len * cfg.output_dim)
+  gpu_grads = buf_f32_alloc(model.layout.total_params)
+  defer gpu_logits.free()
+  defer gpu_grads.free()
+  _ = tr.download_logits(gpu_logits.data)
+  _ = tr.download_grads(gpu_grads.data)
+
+  i = 0
+  while i < batch * seq_len * cfg.output_dim
+    assert_close_f64(gpu_logits.at(i).to_f64, cpu_logits.at(i).to_f64, 0.0005, "#{label} logit[#{i}]")
+    i += 1
+  end
+  i = 0
+  while i < model.layout.total_params
+    assert_close_f64(gpu_grads.at(i).to_f64, model.grads.at(i).to_f64, 0.001, "#{label} grad[#{i}]")
+    i += 1
+  end
+
+  # Verify 1 GPU AdamW step matches CPU AdamW step.
+  opt = adamw_init(model.layout.total_params, 0.005, 0.9, 0.999, 0.00000001, 0.0001, 50.0)
+  defer opt.free()
+  _ = opt.step(model.params.ptr_at(0), model.grads.ptr_at(0))
+  _ = tr.run_batch_step(batch.to_u32, seq_len.to_u32, n_passes.to_u32, true, true)
+  gpu_params = buf_f32_alloc(model.layout.total_params)
+  defer gpu_params.free()
+  _ = tr.download_params(gpu_params.data)
+  i = 0
+  while i < model.layout.total_params
+    assert_close_f64(gpu_params.at(i).to_f64, model.params.at(i).to_f64, 0.001, "#{label} adamw param[#{i}]")
+    i += 1
+  end
+end
+
+def check_looped_gpu_vs_cpu(gctx: GpuContext, cfg: LoopedConfig, batch: Usize, seq_len: Usize, n_passes: Usize, seed_val: U64, label: String) -> Void
+  model = looped_model_init(cfg, seed_val)
+  defer model.free()
+  gen = rng_seed(seed_val + 321)
+
+  tr_opt = gpu_trainer_for_looped(gctx, &model, batch, seq_len, seq_len, n_passes, 0.005, 0.0001, 50.0)
+  assert(tr_opt != nil, "#{label} gpu_trainer_for_looped succeeded")
+  if tr_opt == nil
+    return
+  end
+  tr = tr_opt
+  defer tr.destroy()
+
+  ws = looped_workspace_alloc(cfg, seq_len, n_passes)
+  defer ws.free()
+
+  x_all = buf_f32_alloc(batch * seq_len * cfg.input_dim)
+  t_all = buf_f32_alloc(batch * seq_len * cfg.output_dim)
+  m_all = Heap.alloc_slice[U8](batch * seq_len)
+  defer x_all.free()
+  defer t_all.free()
+  defer Heap.free_slice(m_all)
+
+  i: Usize = 0
+  while i < batch * seq_len * cfg.input_dim
+    v = gen.next_normal_f32(0.8.to_f32)
+    x_all.set(i, v)
+    tr.h_x.set(i, v)
+    i += 1
+  end
+  i = 0
+  while i < batch * seq_len * cfg.output_dim
+    v = gen.next_bit()
+    t_all.set(i, v)
+    tr.h_tgt.set(i, v)
+    i += 1
+  end
+  b: Usize = 0
+  while b < batch
+    n_bits: Usize = 0
+    t: Usize = 0
+    while t < seq_len
+      if t >= seq_len / 2
+        m_all[b * seq_len + t] = 1
+        tr.h_mask[b * seq_len + t] = 1
+        n_bits += cfg.output_dim
+      else
+        m_all[b * seq_len + t] = 0
+        tr.h_mask[b * seq_len + t] = 0
+      end
+      t += 1
+    end
+    tr.h_inv.set(b, (1.0 / n_bits.to_f64).to_f32)
+    b += 1
+  end
+
+  model.zero_grad()
+  cpu_logits = buf_f32_alloc(batch * seq_len * cfg.output_dim)
+  defer cpu_logits.free()
+  cpu_loss = 0.0
+  b = 0
+  while b < batch
+    cpu_loss += looped_fwd_bwd_bce(
+      &model, &ws,
+      x_all.ptr_at(b * seq_len * cfg.input_dim),
+      t_all.ptr_at(b * seq_len * cfg.output_dim),
+      &m_all.ptr[b * seq_len],
+      seq_len, n_passes
+    )
+    copy_f32(cpu_logits.ptr_at(b * seq_len * cfg.output_dim), ws.logits.ptr_at(0), seq_len * cfg.output_dim)
+    b += 1
+  end
+  cpu_loss = cpu_loss / batch.to_f64
+  scale_grads(model.grads.ptr_at(0), model.layout.total_params, (1.0 / batch.to_f64).to_f32)
+
+  _ = tr.io_x_buf.upload_raw(bitcast[Ptr[U8]](tr.h_x.ptr_at(0)), (batch * seq_len * cfg.input_dim * 4).to_u64, 0)
+  _ = tr.io_tgt_buf.upload_raw(bitcast[Ptr[U8]](tr.h_tgt.ptr_at(0)), (batch * seq_len * cfg.output_dim * 4).to_u64, 0)
+  _ = tr.io_mask_buf.upload_raw(bitcast[Ptr[U8]](tr.h_mask.ptr), (batch * seq_len * 4).to_u64, 0)
+  _ = tr.io_inv_buf.upload_raw(bitcast[Ptr[U8]](tr.h_inv.ptr_at(0)), (batch * 4).to_u64, 0)
+
+  res = tr.run_batch_step(batch.to_u32, seq_len.to_u32, n_passes.to_u32, true, false)
+  assert_close_f64(res.loss, cpu_loss, 0.0005, "#{label} loss")
+
+  gpu_logits = buf_f32_alloc(batch * seq_len * cfg.output_dim)
+  gpu_grads = buf_f32_alloc(model.layout.total_params)
+  defer gpu_logits.free()
+  defer gpu_grads.free()
+  _ = tr.download_logits(gpu_logits.data)
+  _ = tr.download_grads(gpu_grads.data)
+
+  i = 0
+  while i < batch * seq_len * cfg.output_dim
+    assert_close_f64(gpu_logits.at(i).to_f64, cpu_logits.at(i).to_f64, 0.0005, "#{label} logit[#{i}]")
+    i += 1
+  end
+  i = 0
+  while i < model.layout.total_params
+    assert_close_f64(gpu_grads.at(i).to_f64, model.grads.at(i).to_f64, 0.001, "#{label} grad[#{i}]")
+    i += 1
+  end
+end
+
+def test_gpu_vs_cpu_nnt_and_looped_parity() -> Void
+  gctx_opt = gpu_context_create()
+  if gctx_opt == nil
+    return
+  end
+  gctx = gctx_opt
+  defer gctx.destroy()
+
+  # 1. NNT shared + subspace
+  cfg1 = NntConfig.new(
+    2, 2, 8, 4, 16, 1, 3, 2, 3, 3,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.shared, ChannelKind.subspace,
+    true, false
+  )
+  check_nnt_gpu_vs_cpu(gctx, cfg1, 3, 5, 3, 101, "nnt_shared_subspace")
+
+  # 2. NNT per_layer + subspace
+  cfg2 = NntConfig.new(
+    2, 2, 8, 2, 16, 1, 3, 1, 3, 3,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.per_layer, ChannelKind.subspace,
+    true, false
+  )
+  check_nnt_gpu_vs_cpu(gctx, cfg2, 2, 4, 3, 202, "nnt_per_layer_subspace")
+
+  # 3. NNT separate + none
+  cfg3 = NntConfig.new(
+    2, 2, 4, 2, 8, 0, 3, 2, 3, 3,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.separate, ChannelKind.none,
+    true, false
+  )
+  check_nnt_gpu_vs_cpu(gctx, cfg3, 2, 4, 3, 303, "nnt_separate_none")
+
+  # 4. Looped Transformer residual (2 layers)
+  lcfg1 = LoopedConfig.new(
+    2, 8, 4, 16, 3, 2, 3, 3,
+    10000.0, 0.00001.to_f32,
+    true, false
+  )
+  check_looped_gpu_vs_cpu(gctx, lcfg1, 3, 5, 3, 404, "looped_residual_2l")
+
+  # 5. Looped Transformer unit_rms (1 layer)
+  lcfg2 = LoopedConfig.new(
+    1, 8, 4, 16, 3, 2, 3, 3,
+    10000.0, 0.00001.to_f32,
+    true, true
+  )
+  check_looped_gpu_vs_cpu(gctx, lcfg2, 3, 5, 3, 505, "looped_unit_rms_1l")
+end
+
+def test_gpu_eval_extrapolation_and_training() -> Void
+  gctx_opt = gpu_context_create()
+  if gctx_opt == nil
+    return
+  end
+  gctx = gctx_opt
+  defer gctx.destroy()
+
+  cfg = NntConfig.new(
+    2, 2, 8, 4, 32, 1, 3, 1, 3, 3,
+    10000.0, 0.00001.to_f32,
+    BlockSharing.shared, ChannelKind.subspace,
+    true, false
+  )
+  model = nnt_model_init(cfg, 777)
+  defer model.free()
+
+  tr_opt = gpu_trainer_for_nnt(gctx, &model, 8, 9, 25, 3, 0.01, 0.0, 50.0)
+  assert(tr_opt != nil, "gpu trainer init")
+  if tr_opt == nil
+    return
+  end
+  tr = tr_opt
+  defer tr.destroy()
+
+  gen = rng_seed(888)
+  r0 = tr.train_step(TaskKind.addition, 4, 3, 8, &gen)
+  assert(is_finite_f64(r0.loss), "initial GPU loss finite")
+
+  r_last = r0
+  s: Usize = 0
+  while s < 40
+    r_last = tr.train_step(TaskKind.addition, 4, 3, 8, &gen)
+    s += 1
+  end
+  assert(is_finite_f64(r_last.loss), "final GPU loss finite")
+  assert(r_last.loss < r0.loss, "GPU training decreases loss")
+
+  # Evaluate at longer held-out length N=12 (seq_len=25 > train_seq=9) with 6 passes (> max_passes=3)!
+  ev = tr.eval_task(TaskKind.addition, 12, 6, 16, 999)
+  assert(is_finite_f64(ev.loss), "GPU extrapolated eval loss finite")
+  assert(ev.total_bits > 0, "GPU extrapolated eval counted bits")
+end

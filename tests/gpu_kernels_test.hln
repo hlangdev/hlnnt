@@ -1,0 +1,89 @@
+import test
+import "hlgpu/kernel"
+import "hlgpu/device"
+import gpu_kernels
+
+def check_kernel(kb: KernelBuilder, name: String) -> Void
+  words = kb.build()
+  res = verify_spirv(words.as_slice)
+  assert(res.error_code == 0, "#{name} SPIR-V invalid: code=#{res.error_code}")
+  assert(kb.push_constant_bytes() <= 128, "#{name} push constants <= 128B")
+end
+
+def test_all_spirv_kernels_verify() -> Void
+  check_kernel(k_zero_f32_builder(), "k_zero_f32")
+  check_kernel(k_axpby_f32_builder(), "k_axpby_f32")
+  check_kernel(k_check_active_mask_builder(), "k_check_active_mask")
+  check_kernel(k_linear_fwd_builder(), "k_linear_fwd")
+  check_kernel(k_linear_bwd_x_builder(), "k_linear_bwd_x")
+  check_kernel(k_linear_bwd_w_builder(), "k_linear_bwd_w")
+  check_kernel(k_rmsnorm_fwd_builder(), "k_rmsnorm_fwd")
+  check_kernel(k_rmsnorm_bwd_x_builder(), "k_rmsnorm_bwd_x")
+  check_kernel(k_rmsnorm_bwd_gamma_builder(), "k_rmsnorm_bwd_gamma")
+  check_kernel(k_rope_inplace_builder(), "k_rope_inplace")
+  check_kernel(k_causal_attn_fwd_builder(), "k_causal_attn_fwd")
+  check_kernel(k_causal_attn_bwd_q_builder(), "k_causal_attn_bwd_q")
+  check_kernel(k_causal_attn_bwd_kv_builder(), "k_causal_attn_bwd_kv")
+  check_kernel(k_gelu_fwd_builder(), "k_gelu_fwd")
+  check_kernel(k_gelu_bwd_builder(), "k_gelu_bwd")
+  check_kernel(k_channel_copy_fwd_builder(), "k_channel_copy_fwd")
+  check_kernel(k_channel_rank_z_fwd_builder(), "k_channel_rank_z_fwd")
+  check_kernel(k_channel_rank_u_fwd_builder(), "k_channel_rank_u_fwd")
+  check_kernel(k_channel_rank_dz_bwd_builder(), "k_channel_rank_dz_bwd")
+  check_kernel(k_channel_bwd_h_builder(), "k_channel_bwd_h")
+  check_kernel(k_channel_bwd_ein_builder(), "k_channel_bwd_ein")
+  check_kernel(k_channel_bwd_a_builder(), "k_channel_bwd_a")
+  check_kernel(k_channel_bwd_vu_builder(), "k_channel_bwd_vu")
+  check_kernel(k_top_mean_fwd_builder(), "k_top_mean_fwd")
+  check_kernel(k_top_mean_bwd_builder(), "k_top_mean_bwd")
+  check_kernel(k_bce_loss_grad_builder(), "k_bce_loss_grad")
+  check_kernel(k_reduce_sum_f32_builder(), "k_reduce_sum_f32")
+  check_kernel(k_adamw_step_builder(), "k_adamw_step")
+  check_kernel(k_bias_add_f32_builder(), "k_bias_add_f32")
+  check_kernel(k_bias_bwd_f32_builder(), "k_bias_bwd_f32")
+  check_kernel(k_dropout_f32_builder(), "k_dropout_f32")
+  check_kernel(k_linear_fwd_tiled_builder(), "k_linear_fwd_tiled")
+  check_kernel(k_linear_bwd_x_tiled_builder(), "k_linear_bwd_x_tiled")
+  check_kernel(k_channel_copy_fwd_tiled_builder(), "k_channel_copy_fwd_tiled")
+  check_kernel(k_channel_bwd_h_tiled_builder(), "k_channel_bwd_h_tiled")
+end
+
+def test_live_gpu_pipeline_compile() -> Void
+  dev_opt = gpu_create_device()
+  if dev_opt == nil
+    return
+  end
+  dev = dev_opt
+  defer dev.destroy()
+
+  p1 = dev.create_pipeline_from_builder(k_linear_fwd_builder())
+  assert(p1 != nil, "compile k_linear_fwd on Vulkan GPU")
+  if p1 != nil
+    p1.destroy()
+  end
+  p2 = dev.create_pipeline_from_builder(k_causal_attn_fwd_builder())
+  assert(p2 != nil, "compile k_causal_attn_fwd on Vulkan GPU")
+  if p2 != nil
+    p2.destroy()
+  end
+  p3 = dev.create_pipeline_from_builder(k_causal_attn_bwd_q_builder())
+  assert(p3 != nil, "compile k_causal_attn_bwd_q on Vulkan GPU")
+  if p3 != nil
+    p3.destroy()
+  end
+  p4 = dev.create_pipeline_from_builder(k_causal_attn_bwd_kv_builder())
+  assert(p4 != nil, "compile k_causal_attn_bwd_kv on Vulkan GPU")
+  if p4 != nil
+    p4.destroy()
+  end
+  p5 = dev.create_pipeline_from_builder(k_channel_bwd_vu_builder())
+  assert(p5 != nil, "compile k_channel_bwd_vu on Vulkan GPU")
+  if p5 != nil
+    p5.destroy()
+  end
+  p6 = dev.create_pipeline_from_builder(k_adamw_step_builder())
+  assert(p6 != nil, "compile k_adamw_step on Vulkan GPU")
+  if p6 != nil
+    p6.destroy()
+  end
+end

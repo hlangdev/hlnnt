@@ -1,0 +1,382 @@
+# Publication-grade 16:9 SVG chart and CSV report generator for NNT vs Looped Transformer
+# length-generalisation showcases (pure H, zero external plotting dependencies).
+
+import "std/fs" as fs
+import math_ops
+
+struct SweepPoint
+  length: Usize
+  nnt_bit_acc: F64
+  nnt_seq_acc: F64
+  nnt_loss: F64
+  lt_bit_acc: F64
+  lt_seq_acc: F64
+  lt_loss: F64
+end
+
+struct CompareMeta
+  task_name: String
+  device_name: String
+  nnt_label: String
+  lt_label: String
+  nnt_params: Usize
+  lt_params: Usize
+  steps: Usize
+  batch: Usize
+  train_min: Usize
+  train_max: Usize
+  passes_min: Usize
+  passes_max: Usize
+  lt_passes_min: Usize
+  lt_passes_max: Usize
+  main_test_len: Usize
+  dropout: F64
+  eval_episodes: Usize
+  nnt_train_sec: F64
+  lt_train_sec: F64
+end
+
+priv def fmt_1(v: F64) -> String
+  x = v
+  sign = ""
+  if x < 0.0
+    sign = "-"
+    x = 0.0 - x
+  end
+  scaled = (x * 10.0 + 0.5).to_i64
+  whole = scaled / 10
+  frac = scaled % 10
+  "#{sign}#{whole}.#{frac}"
+end
+
+priv def fmt_2(v: F64) -> String
+  x = v
+  sign = ""
+  if x < 0.0
+    sign = "-"
+    x = 0.0 - x
+  end
+  scaled = (x * 100.0 + 0.5).to_i64
+  whole = scaled / 100
+  frac = scaled % 100
+  f0 = (frac / 10) % 10
+  f1 = frac % 10
+  "#{sign}#{whole}.#{f0}#{f1}"
+end
+
+priv def fmt_commas(n: Usize) -> String
+  if n < 1000
+    return "#{n}"
+  end
+  if n < 1000000
+    hi = n / 1000
+    lo = n % 1000
+    d0 = (lo / 100) % 10
+    d1 = (lo / 10) % 10
+    d2 = lo % 10
+    return "#{hi},#{d0}#{d1}#{d2}"
+  end
+  m = n / 1000000
+  rem = n % 1000000
+  k = rem / 1000
+  lo = rem % 1000
+  k0 = (k / 100) % 10
+  k1 = (k / 10) % 10
+  k2 = k % 10
+  d0 = (lo / 100) % 10
+  d1 = (lo / 10) % 10
+  d2 = lo % 10
+  "#{m},#{k0}#{k1}#{k2},#{d0}#{d1}#{d2}"
+end
+
+priv def xml_escape(s: String) -> String
+  out = ""
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch == '&'
+      out = out + "&amp;"
+    elsif ch == '<'
+      out = out + "&lt;"
+    elsif ch == '>'
+      out = out + "&gt;"
+    elsif ch == '"'
+      out = out + "&quot;"
+    else
+      out = out + String.from_bytes(&s.cstr[i], 1)
+    end
+    i += 1
+  end
+  out
+end
+
+def write_compare_csv(path: String, meta: CompareMeta, pts: Slice[SweepPoint]) -> Bool
+  out = "task,length,in_dist,nnt_bit_acc,nnt_seq_acc,nnt_loss,lt_bit_acc,lt_seq_acc,lt_loss\n"
+  i: Usize = 0
+  while i < pts.len
+    pt = pts[i]
+    in_d = "0"
+    if pt.length >= meta.train_min and pt.length <= meta.train_max
+      in_d = "1"
+    end
+    out = out + "#{meta.task_name},#{pt.length},#{in_d},#{fmt_2(pt.nnt_bit_acc * 100.0)},#{fmt_2(pt.nnt_seq_acc * 100.0)},#{fmt_2(pt.nnt_loss)},#{fmt_2(pt.lt_bit_acc * 100.0)},#{fmt_2(pt.lt_seq_acc * 100.0)},#{fmt_2(pt.lt_loss)}\n"
+    i += 1
+  end
+  fs.write_file(path, out)
+end
+
+priv def render_panel(
+  px: F64,
+  py: F64,
+  pw: F64,
+  ph: F64,
+  title: String,
+  y_label: String,
+  use_seq_acc: Bool,
+  meta: CompareMeta,
+  pts: Slice[SweepPoint]
+) -> String
+  out = ""
+  # Panel card
+  out = out + "  <rect x=\"#{fmt_1(px)}\" y=\"#{fmt_1(py)}\" width=\"#{fmt_1(pw)}\" height=\"#{fmt_1(ph)}\" rx=\"12\" fill=\"#11161f\" stroke=\"#232c3d\" stroke-width=\"1.2\"/>\n"
+  out = out + "  <text x=\"#{fmt_1(px + 22.0)}\" y=\"#{fmt_1(py + 32.0)}\" fill=\"#f3f6fc\" font-size=\"17\" font-weight=\"700\">#{xml_escape(title)}</text>\n"
+
+  gx = px + 62.0
+  gy = py + 54.0
+  gw = pw - 90.0
+  gh = ph - 108.0
+
+  # Horizontal grid lines (0%, 25%, 50%, 75%, 100%)
+  t_idx: Usize = 0
+  while t_idx <= 4
+    frac = t_idx.to_f64 * 0.25
+    yy = gy + gh * (1.0 - frac)
+    pct = t_idx * 25
+    stroke = "#1d2534"
+    if t_idx == 0
+      stroke = "#323f56"
+    end
+    out = out + "  <line x1=\"#{fmt_1(gx)}\" y1=\"#{fmt_1(yy)}\" x2=\"#{fmt_1(gx + gw)}\" y2=\"#{fmt_1(yy)}\" stroke=\"#{stroke}\" stroke-width=\"1\"/>\n"
+    out = out + "  <text x=\"#{fmt_1(gx - 10.0)}\" y=\"#{fmt_1(yy + 4.0)}\" fill=\"#8b9bb4\" font-size=\"12\" text-anchor=\"end\">#{pct}%</text>\n"
+    t_idx += 1
+  end
+
+  if pts.len == 0
+    return out
+  end
+
+  min_l = pts[0].length.to_f64
+  max_l = pts[pts.len - 1].length.to_f64
+  if max_l <= min_l
+    max_l = min_l + 1.0
+  end
+  span_l = max_l - min_l
+
+  # Shaded in-distribution training region [train_min .. train_max]
+  id_lo = max_f64(min_l, meta.train_min.to_f64)
+  id_hi = min_f64(max_l, meta.train_max.to_f64)
+  if id_hi >= id_lo
+    x0 = gx + ((id_lo - min_l) / span_l) * gw
+    x1 = gx + ((id_hi - min_l) / span_l) * gw
+    shade_w = max_f64(x1 - x0, 8.0)
+    out = out + "  <rect x=\"#{fmt_1(x0)}\" y=\"#{fmt_1(gy)}\" width=\"#{fmt_1(shade_w)}\" height=\"#{fmt_1(gh)}\" fill=\"#1f3a5f\" fill-opacity=\"0.28\"/>\n"
+    out = out + "  <line x1=\"#{fmt_1(x1)}\" y1=\"#{fmt_1(gy)}\" x2=\"#{fmt_1(x1)}\" y2=\"#{fmt_1(gy + gh)}\" stroke=\"#64748b\" stroke-width=\"1.2\" stroke-dasharray=\"5,5\"/>\n"
+    out = out + "  <text x=\"#{fmt_1(x0 + shade_w * 0.5)}\" y=\"#{fmt_1(gy + gh - 8.0)}\" fill=\"#64748b\" font-size=\"10.5\" font-weight=\"600\" text-anchor=\"middle\">train</text>\n"
+    out = out + "  <text x=\"#{fmt_1(x1 + 7.0)}\" y=\"#{fmt_1(gy + gh - 8.0)}\" fill=\"#94a3b8\" font-size=\"10.5\" font-weight=\"600\">OOD &#8594;</text>\n"
+  end
+
+  # Chance baseline (50%) on Bit Accuracy panel
+  if !use_seq_acc
+    y_ch = gy + gh * 0.5
+    out = out + "  <line x1=\"#{fmt_1(gx)}\" y1=\"#{fmt_1(y_ch)}\" x2=\"#{fmt_1(gx + gw)}\" y2=\"#{fmt_1(y_ch)}\" stroke=\"#475569\" stroke-width=\"1.2\" stroke-dasharray=\"3,4\"/>\n"
+    out = out + "  <text x=\"#{fmt_1(gx + 6.0)}\" y=\"#{fmt_1(y_ch + 14.0)}\" fill=\"#64748b\" font-size=\"10.5\">chance (50%)</text>\n"
+  end
+
+  # Main paper test length vertical marker (e.g. N=50 sorting, N=20 addition/reversal)
+  if meta.main_test_len.to_f64 >= min_l and meta.main_test_len.to_f64 <= max_l
+    xm = gx + ((meta.main_test_len.to_f64 - min_l) / span_l) * gw
+    out = out + "  <line x1=\"#{fmt_1(xm)}\" y1=\"#{fmt_1(gy)}\" x2=\"#{fmt_1(xm)}\" y2=\"#{fmt_1(gy + gh)}\" stroke=\"#38bdf8\" stroke-opacity=\"0.45\" stroke-width=\"1.2\" stroke-dasharray=\"4,3\"/>\n"
+    m_anchor = "middle"
+    m_lx = xm
+    if xm > gx + gw - 55.0
+      m_anchor = "end"
+      m_lx = xm - 5.0
+    end
+    out = out + "  <text x=\"#{fmt_1(m_lx)}\" y=\"#{fmt_1(gy - 7.0)}\" fill=\"#38bdf8\" fill-opacity=\"0.85\" font-size=\"10.5\" font-weight=\"600\" text-anchor=\"#{m_anchor}\">paper test N=#{meta.main_test_len}</text>\n"
+  end
+
+  # X-axis ticks
+  i: Usize = 0
+  while i < pts.len
+    xx = gx + ((pts[i].length.to_f64 - min_l) / span_l) * gw
+    out = out + "  <line x1=\"#{fmt_1(xx)}\" y1=\"#{fmt_1(gy + gh)}\" x2=\"#{fmt_1(xx)}\" y2=\"#{fmt_1(gy + gh + 5.0)}\" stroke=\"#475569\" stroke-width=\"1\"/>\n"
+    out = out + "  <text x=\"#{fmt_1(xx)}\" y=\"#{fmt_1(gy + gh + 20.0)}\" fill=\"#cbd5e1\" font-size=\"12\" text-anchor=\"middle\">N=#{pts[i].length}</text>\n"
+    i += 1
+  end
+
+  # Build polyline paths
+  lt_path = ""
+  nnt_path = ""
+  i = 0
+  while i < pts.len
+    pt = pts[i]
+    xx = gx + ((pt.length.to_f64 - min_l) / span_l) * gw
+    lt_v = pt.lt_bit_acc
+    nnt_v = pt.nnt_bit_acc
+    if use_seq_acc
+      lt_v = pt.lt_seq_acc
+      nnt_v = pt.nnt_seq_acc
+    end
+    y_lt = gy + gh * (1.0 - clamp_f64(lt_v, 0.0, 1.0))
+    y_nnt = gy + gh * (1.0 - clamp_f64(nnt_v, 0.0, 1.0))
+    if i == 0
+      lt_path = "M #{fmt_1(xx)} #{fmt_1(y_lt)}"
+      nnt_path = "M #{fmt_1(xx)} #{fmt_1(y_nnt)}"
+    else
+      lt_path = lt_path + " L #{fmt_1(xx)} #{fmt_1(y_lt)}"
+      nnt_path = nnt_path + " L #{fmt_1(xx)} #{fmt_1(y_nnt)}"
+    end
+    i += 1
+  end
+
+  # Draw Looped Transformer curve (amber/coral) and NNT curve (cyan/emerald)
+  out = out + "  <path d=\"#{lt_path}\" fill=\"none\" stroke=\"#f97316\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n"
+  out = out + "  <path d=\"#{nnt_path}\" fill=\"none\" stroke=\"#22d3ee\" stroke-width=\"3.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n"
+
+  # Markers and non-overlapping value labels
+  last_lbl_x = -1000.0
+  i = 0
+  while i < pts.len
+    pt = pts[i]
+    xx = gx + ((pt.length.to_f64 - min_l) / span_l) * gw
+    lt_v = pt.lt_bit_acc
+    nnt_v = pt.nnt_bit_acc
+    if use_seq_acc
+      lt_v = pt.lt_seq_acc
+      nnt_v = pt.nnt_seq_acc
+    end
+    y_lt = gy + gh * (1.0 - clamp_f64(lt_v, 0.0, 1.0))
+    y_nnt = gy + gh * (1.0 - clamp_f64(nnt_v, 0.0, 1.0))
+
+    out = out + "  <circle cx=\"#{fmt_1(xx)}\" cy=\"#{fmt_1(y_lt)}\" r=\"4.5\" fill=\"#f97316\" stroke=\"#0b0f17\" stroke-width=\"1.5\"/>\n"
+    out = out + "  <circle cx=\"#{fmt_1(xx)}\" cy=\"#{fmt_1(y_nnt)}\" r=\"5\" fill=\"#22d3ee\" stroke=\"#0b0f17\" stroke-width=\"1.5\"/>\n"
+
+    # Show labels on key milestones (train_max, main_test_len, last point) and spaced interior points (>= 54px apart)
+    is_key = (i == pts.len - 1) or (pt.length == meta.train_max) or (pt.length == meta.main_test_len)
+    show_lbl = is_key or (i > 0 and (xx - last_lbl_x) >= 54.0 and (gx + gw - xx) >= 48.0)
+    if show_lbl and !is_key
+      # Skip if too close to an upcoming key point (train_max or main_test_len)
+      if meta.train_max > pt.length
+        x_tm = gx + ((meta.train_max.to_f64 - min_l) / span_l) * gw
+        if (x_tm - xx) < 46.0
+          show_lbl = false
+        end
+      end
+      if meta.main_test_len > pt.length
+        x_mt = gx + ((meta.main_test_len.to_f64 - min_l) / span_l) * gw
+        if (x_mt - xx) < 46.0
+          show_lbl = false
+        end
+      end
+    end
+    if show_lbl and (xx - last_lbl_x) >= 40.0
+      last_lbl_x = xx
+      # Anchor higher accuracy label above, lower accuracy label below; guarantee >= 15px vertical separation.
+      nnt_ly = y_nnt - 10.0
+      lt_ly = y_lt + 17.0
+      if lt_v > nnt_v
+        lt_ly = y_lt - 10.0
+        nnt_ly = y_nnt + 17.0
+      end
+      # Clamp within vertical plot bounds [gy + 12, gy + gh - 20] and resolve overlaps
+      top_bound = gy + 14.0
+      bot_bound = gy + gh - 22.0
+      if nnt_v >= lt_v
+        if nnt_ly < top_bound
+          nnt_ly = y_nnt + 16.0
+          lt_ly = max_f64(y_lt + 16.0, nnt_ly + 15.0)
+        end
+        if lt_ly > bot_bound
+          lt_ly = bot_bound
+          nnt_ly = min_f64(nnt_ly, lt_ly - 15.0)
+        end
+        if lt_ly - nnt_ly < 15.0
+          mid = 0.5 * (nnt_ly + lt_ly)
+          nnt_ly = max_f64(top_bound, mid - 8.0)
+          lt_ly = nnt_ly + 15.0
+          if lt_ly > bot_bound
+            lt_ly = bot_bound
+            nnt_ly = lt_ly - 15.0
+          end
+        end
+      else
+        if lt_ly < top_bound
+          lt_ly = y_lt + 16.0
+          nnt_ly = max_f64(y_nnt + 16.0, lt_ly + 15.0)
+        end
+        if nnt_ly > bot_bound
+          nnt_ly = bot_bound
+          lt_ly = min_f64(lt_ly, nnt_ly - 15.0)
+        end
+        if nnt_ly - lt_ly < 15.0
+          mid = 0.5 * (lt_ly + nnt_ly)
+          lt_ly = max_f64(top_bound, mid - 8.0)
+          nnt_ly = lt_ly + 15.0
+          if nnt_ly > bot_bound
+            nnt_ly = bot_bound
+            lt_ly = nnt_ly - 15.0
+          end
+        end
+      end
+      lbl_anchor = "middle"
+      lx = xx
+      if i == pts.len - 1
+        lbl_anchor = "end"
+        lx = xx + 6.0
+      end
+      out = out + "  <text x=\"#{fmt_1(lx)}\" y=\"#{fmt_1(nnt_ly)}\" fill=\"#67e8f9\" stroke=\"#0b0f17\" stroke-width=\"3\" paint-order=\"stroke\" font-size=\"11\" font-weight=\"700\" text-anchor=\"#{lbl_anchor}\">#{fmt_1(nnt_v * 100.0)}%</text>\n"
+      out = out + "  <text x=\"#{fmt_1(lx)}\" y=\"#{fmt_1(lt_ly)}\" fill=\"#fdba74\" stroke=\"#0b0f17\" stroke-width=\"3\" paint-order=\"stroke\" font-size=\"11\" font-weight=\"600\" text-anchor=\"#{lbl_anchor}\">#{fmt_1(lt_v * 100.0)}%</text>\n"
+    end
+    i += 1
+  end
+
+  # Axis captions
+  out = out + "  <text x=\"#{fmt_1(gx + gw * 0.5)}\" y=\"#{fmt_1(py + ph - 14.0)}\" fill=\"#94a3b8\" font-size=\"12\" text-anchor=\"middle\">Held-out sequence length (trained on N=#{meta.train_min}..#{meta.train_max})</text>\n"
+  out = out + "  <text x=\"#{fmt_1(px + 18.0)}\" y=\"#{fmt_1(gy + gh * 0.5)}\" fill=\"#94a3b8\" font-size=\"12\" text-anchor=\"middle\" transform=\"rotate(-90 #{fmt_1(px + 18.0)} #{fmt_1(gy + gh * 0.5)})\">#{xml_escape(y_label)}</text>\n"
+  out
+end
+
+# Write a 1200x675 (16:9) dark-mode SVG card showcasing NNT vs Looped Transformer length generalization.
+def write_compare_svg(path: String, meta: CompareMeta, pts: Slice[SweepPoint]) -> Bool
+  svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1200 675\" width=\"1200\" height=\"675\" font-family=\"Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif\">\n"
+  svg = svg + "  <defs>\n"
+  svg = svg + "    <linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">\n"
+  svg = svg + "      <stop offset=\"0%\" stop-color=\"#0a0e17\"/>\n"
+  svg = svg + "      <stop offset=\"100%\" stop-color=\"#0f172a\"/>\n"
+  svg = svg + "    </linearGradient>\n"
+  svg = svg + "  </defs>\n"
+  svg = svg + "  <rect width=\"1200\" height=\"675\" fill=\"url(#bg)\"/>\n"
+
+  # Header
+  svg = svg + "  <text x=\"42\" y=\"52\" fill=\"#f8fafc\" font-size=\"28\" font-weight=\"800\" letter-spacing=\"-0.5\">hlnnt &#8212; Length Generalization: NNT vs Looped Transformer</text>\n"
+  svg = svg + "  <text x=\"42\" y=\"78\" fill=\"#94a3b8\" font-size=\"13.5\">Task: #{xml_escape(meta.task_name)}  |  Train N=#{meta.train_min}..#{meta.train_max}, #{fmt_commas(meta.steps)} steps (batch #{meta.batch}, drop #{fmt_2(meta.dropout)}), best-dev ckpt  |  Pure H + Vulkan on #{xml_escape(meta.device_name)}</text>\n"
+
+  # Legend pills
+  svg = svg + "  <rect x=\"42\" y=\"96\" width=\"540\" height=\"38\" rx=\"8\" fill=\"#111827\" stroke=\"#1e293b\" stroke-width=\"1\"/>\n"
+  svg = svg + "  <circle cx=\"62\" cy=\"115\" r=\"6\" fill=\"#22d3ee\"/>\n"
+  svg = svg + "  <text x=\"76\" y=\"120\" fill=\"#e2e8f0\" font-size=\"13\" font-weight=\"700\">NNT (#{xml_escape(meta.nnt_label)}, P=#{meta.passes_min}..#{meta.passes_max}) &#8212; #{fmt_commas(meta.nnt_params)} params (#{fmt_1(meta.nnt_train_sec)}s)</text>\n"
+
+  svg = svg + "  <rect x=\"604\" y=\"96\" width=\"554\" height=\"38\" rx=\"8\" fill=\"#111827\" stroke=\"#1e293b\" stroke-width=\"1\"/>\n"
+  svg = svg + "  <circle cx=\"624\" cy=\"115\" r=\"6\" fill=\"#f97316\"/>\n"
+  svg = svg + "  <text x=\"638\" y=\"120\" fill=\"#e2e8f0\" font-size=\"13\" font-weight=\"700\">#{xml_escape(meta.lt_label)} (P=#{meta.lt_passes_min}..#{meta.lt_passes_max}) &#8212; #{fmt_commas(meta.lt_params)} params (#{fmt_1(meta.lt_train_sec)}s)</text>\n"
+
+  # Two side-by-side panels
+  svg = svg + render_panel(42.0, 152.0, 548.0, 468.0, "Bit Accuracy vs Sequence Length", "Bit Accuracy (%)", false, meta, pts)
+  svg = svg + render_panel(610.0, 152.0, 548.0, 468.0, "Exact Sequence Accuracy vs Length", "Exact Match (%)", true, meta, pts)
+
+  # Footer
+  svg = svg + "  <text x=\"42\" y=\"648\" fill=\"#64748b\" font-size=\"12\">github.com/hlangdev/hlnnt  |  Paper: Hamdi &amp; Sasano (2026)  |  Eval: #{meta.eval_episodes} episodes/length  |  Zero PyTorch/CUDA (pure H + hlgpu SPIR-V)</text>\n"
+  svg = svg + "</svg>\n"
+
+  fs.write_file(path, svg)
+end
