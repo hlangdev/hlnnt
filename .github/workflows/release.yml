@@ -1,0 +1,293 @@
+name: Release Archives
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+            V="${V#v}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${V}" >> "$GITHUB_OUTPUT"
+
+  package-linux-x86_64:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install H toolchain (hlc + hlpkg)
+        run: |
+          H_VER="0.5.3"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-x86_64.tar.gz" -o /tmp/h.tar.gz
+          tar -xzf /tmp/h.tar.gz -C /tmp
+          echo "/tmp/h-${H_VER}-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Build, test, and package Linux x86_64 archive
+        run: |
+          VER="${{ needs.meta.outputs.version }}"
+          PKG="hlnnt-${VER}-linux-x86_64"
+          hlpkg sync
+          make build
+          hlc test tests/math_ops_test.hln
+          hlc test tests/tasks_test.hln
+          hlc test tests/grad_check_test.hln
+          hlc test tests/train_smoke_test.hln
+          hlc test tests/gpu_kernels_test.hln
+          mkdir -p "dist/${PKG}/bin"
+          cp build/hlnnt "dist/${PKG}/bin/hlnnt"
+          cp LICENSE README.md CHANGELOG.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS-linux-x86_64.txt)
+          ./dist/${PKG}/bin/hlnnt info --task sorting
+
+      - name: Scan archive
+        run: |
+          python3 - << 'PY'
+          import tarfile, subprocess, tempfile, pathlib, re
+          tarballs = list(pathlib.Path("dist").glob("hlnnt-*-linux-x86_64.tar.gz"))
+          assert len(tarballs) == 1
+          bad = [
+              ("secret", re.compile(r"(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})")),
+              ("private_ip", re.compile(r"\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b")),
+          ]
+          with tempfile.TemporaryDirectory() as td:
+              with tarfile.open(tarballs[0], "r:gz") as tf:
+                  tf.extractall(td, filter="data")
+              for p in pathlib.Path(td).rglob("*"):
+                  if not p.is_file():
+                      continue
+                  out = subprocess.check_output(["strings", str(p)], text=True, errors="replace") if p.parent.name == "bin" else p.read_text(errors="replace")
+                  for name, rx in bad:
+                      m = rx.search(out)
+                      assert not m, f"Scan hit ({name}) in {p}: {m.group(0)}"
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hlnnt-linux-x86_64
+          path: |
+            dist/hlnnt-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS-linux-x86_64.txt
+
+  package-linux-aarch64:
+    needs: meta
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install H toolchain (hlc + hlpkg)
+        run: |
+          H_VER="0.5.3"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-aarch64.tar.gz" -o /tmp/h.tar.gz
+          tar -xzf /tmp/h.tar.gz -C /tmp
+          echo "/tmp/h-${H_VER}-linux-aarch64/bin" >> "$GITHUB_PATH"
+
+      - name: Build, test, and package Linux aarch64 archive
+        run: |
+          VER="${{ needs.meta.outputs.version }}"
+          PKG="hlnnt-${VER}-linux-aarch64"
+          hlpkg sync
+          make build
+          hlc test tests/math_ops_test.hln
+          hlc test tests/tasks_test.hln
+          hlc test tests/grad_check_test.hln
+          hlc test tests/train_smoke_test.hln
+          hlc test tests/gpu_kernels_test.hln
+          mkdir -p "dist/${PKG}/bin"
+          cp build/hlnnt "dist/${PKG}/bin/hlnnt"
+          cp LICENSE README.md CHANGELOG.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS-linux-aarch64.txt)
+          ./dist/${PKG}/bin/hlnnt info --task sorting
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hlnnt-linux-aarch64
+          path: |
+            dist/hlnnt-*-linux-aarch64.tar.gz
+            dist/SHA256SUMS-linux-aarch64.txt
+
+  package-macos-arm64:
+    needs: meta
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install H toolchain (hlc + hlpkg)
+        run: |
+          H_VER="0.5.3"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-macos-arm64.tar.gz" -o /tmp/h.tar.gz
+          tar -xzf /tmp/h.tar.gz -C /tmp
+          echo "/tmp/h-${H_VER}-macos-arm64/bin" >> "$GITHUB_PATH"
+
+      - name: Build, test, and package macOS arm64 archive
+        run: |
+          VER="${{ needs.meta.outputs.version }}"
+          PKG="hlnnt-${VER}-macos-arm64"
+          hlpkg sync
+          make build
+          hlc test tests/math_ops_test.hln
+          hlc test tests/tasks_test.hln
+          hlc test tests/grad_check_test.hln
+          hlc test tests/train_smoke_test.hln
+          hlc test tests/gpu_kernels_test.hln
+          mkdir -p "dist/${PKG}/bin"
+          cp build/hlnnt "dist/${PKG}/bin/hlnnt"
+          cp LICENSE README.md CHANGELOG.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && shasum -a 256 "${PKG}.tar.gz" > SHA256SUMS-macos-arm64.txt)
+          ./dist/${PKG}/bin/hlnnt info --task sorting
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hlnnt-macos-arm64
+          path: |
+            dist/hlnnt-*-macos-arm64.tar.gz
+            dist/SHA256SUMS-macos-arm64.txt
+
+  package-freebsd-x86_64:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, test, and package FreeBSD x86_64 archive
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.2"
+          mem: 4G
+          cpu: 4
+          prepare: |
+            pkg install -y curl gmake git
+          run: |
+            set -eu
+            H_VER="0.5.3"
+            VER="${{ needs.meta.outputs.version }}"
+            PKG="hlnnt-${VER}-freebsd-x86_64"
+            curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-freebsd-x86_64.tar.gz" -o /tmp/h.tar.gz
+            tar -xzf /tmp/h.tar.gz -C /tmp
+            export PATH="/tmp/h-${H_VER}-freebsd-x86_64/bin:$PATH"
+            hlpkg sync
+            gmake build
+            hlc test tests/math_ops_test.hln
+            hlc test tests/tasks_test.hln
+            hlc test tests/grad_check_test.hln
+            hlc test tests/train_smoke_test.hln
+            hlc test tests/gpu_kernels_test.hln
+            mkdir -p "dist/${PKG}/bin"
+            cp build/hlnnt "dist/${PKG}/bin/hlnnt"
+            cp LICENSE README.md CHANGELOG.md "dist/${PKG}/"
+            tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+            (cd dist && echo "$(sha256 -q "${PKG}.tar.gz")  ${PKG}.tar.gz" > SHA256SUMS-freebsd-x86_64.txt)
+            ./dist/${PKG}/bin/hlnnt info --task sorting
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hlnnt-freebsd-x86_64
+          path: |
+            dist/hlnnt-*-freebsd-x86_64.tar.gz
+            dist/SHA256SUMS-freebsd-x86_64.txt
+
+  package-windows-x86_64:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - name: Preserve LF line endings on Windows checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install H toolchain (hlc.exe + hlpkg.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hVer = '0.5.3'
+          $zip = Join-Path $env:TEMP "h-$hVer-windows-x86_64.zip"
+          $dest = Join-Path $env:TEMP 'h-toolchain'
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/hlangdev/h-lang/releases/download/v$hVer/h-$hVer-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $hBin = Join-Path $dest "h-$hVer-windows-x86_64\bin"
+          "$hBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build, test, and package Windows x86_64 archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ needs.meta.outputs.version }}'
+          $pkgName = "hlnnt-$ver-windows-x86_64"
+          $pkgDir = Join-Path (Join-Path $PWD 'dist') $pkgName
+          & hlpkg.exe sync
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path build, (Join-Path $pkgDir 'bin') | Out-Null
+          & hlc.exe build -O3 -o build\hlnnt.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($t in @('tests\math_ops_test.hln', 'tests\tasks_test.hln', 'tests\grad_check_test.hln', 'tests\train_smoke_test.hln', 'tests\gpu_kernels_test.hln')) {
+            & hlc.exe test $t
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Copy-Item build\hlnnt.exe (Join-Path $pkgDir 'bin\hlnnt.exe')
+          Copy-Item LICENSE, README.md, CHANGELOG.md $pkgDir
+          $zipPath = Join-Path $PWD "dist\$pkgName.zip"
+          Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          "$hash  $pkgName.zip" | Set-Content -Encoding ascii (Join-Path $PWD 'dist\SHA256SUMS-windows-x86_64.txt')
+          & (Join-Path $pkgDir 'bin\hlnnt.exe') info --task sorting
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hlnnt-windows-x86_64
+          path: |
+            dist/hlnnt-*-windows-x86_64.zip
+            dist/SHA256SUMS-windows-x86_64.txt
+
+  publish:
+    needs: [meta, package-linux-x86_64, package-linux-aarch64, package-macos-arm64, package-freebsd-x86_64, package-windows-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Merge checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.meta.outputs.tag }}"
+          cd release-assets
+          cat SHA256SUMS-*.txt | tr -d '\r' | sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" hlnnt-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" hlnnt-* SHA256SUMS.txt --title "hlnnt ${TAG}" --generate-notes
+          fi
