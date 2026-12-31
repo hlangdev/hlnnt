@@ -31,7 +31,7 @@ Run `make clean` to remove build artifacts and `.hl_cache`.
 
 ## Licensing
 
-This repository is licensed under the [BSD 3-Clause License](LICENSE). Contributions are submitted under the same BSD 3-Clause terms. No separate contributor license agreement is required.
+This repository is licensed under the [BSD 3-Clause License](LICENSE). Contributions are submitted under the same BSD 3-Clause terms, and no separate contributor license agreement is required. By opening a pull request, you confirm your changes are original work (or properly attributed permissive-licensed code) that you have the right to submit under the BSD 3-Clause License.
 
 Keep all contributions and optional dependencies strictly OSI-permissive (BSD-2-Clause, BSD-3-Clause, MIT, Apache-2.0, ISC, Zlib, or Unlicense). Do not add copyleft (GPL, LGPL, AGPL), source-available (SSPL, BSL), noncommercial, or proprietary code or dependencies.
 
