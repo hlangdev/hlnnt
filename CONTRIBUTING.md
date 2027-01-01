@@ -37,6 +37,7 @@ Keep all contributions and optional dependencies strictly OSI-permissive (BSD-2-
 
 ## Pull requests
 
+- **Signed commits required:** All pull request commits must carry a GitHub-verified commit signature (SSH or GPG).
 - Keep each pull request focused on one change.
 - Build and test your changes locally before opening a pull request; untested AI-generated diffs will be closed.
 - Say what changed and which test commands you ran.
