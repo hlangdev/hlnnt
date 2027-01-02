@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Install hlnnt on Windows into %LOCALAPPDATA%\Programs\hlnnt\bin
 # (or C:\Program Files\hlnnt\bin with -System) and add it to PATH.
