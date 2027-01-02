@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-Install the **H** toolchain (`hlc`, `hlcheck`, and `hlpkg`) from [hlangdev/h-lang](https://github.com/hlangdev/h-lang). Optionally install **HV** (`hvc`) from [hlangdev/hv-lang](https://github.com/hlangdev/hv-lang) to run `make check-hv`.
+Install the **H** toolchain (`hlc`, `hlcheck`, and `hlpkg`) from [hlangdev/H](https://github.com/hlangdev/H). Optionally install **HV** (`hvc`) from [hlangdev/HV](https://github.com/hlangdev/HV) to run `make check-hv`.
 
 GPU training and `tests/gpu_parity_test.hln` require a Vulkan 1.1+ loader and driver. On Linux, `mesa-vulkan-drivers` (lavapipe) is enough to run the GPU tests without hardware Vulkan.
 

@@ -2,7 +2,7 @@
 
 [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-green.svg)](LICENSE)
 
-A from-scratch implementation of the **Neural Network of Transformers (NNT)** architecture written in [H](https://github.com/hlangdev/h-lang), licensed under the BSD 3-Clause License.
+A from-scratch implementation of the **Neural Network of Transformers (NNT)** architecture written in [H](https://github.com/hlangdev/H), licensed under the BSD 3-Clause License.
 
 ## Paper
 
@@ -55,7 +55,7 @@ Both scripts fetch a checksum-verified release archive when available for your p
 
 ## Build and test
 
-Building from source requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`). Optional strict policy checking works with [HV](https://github.com/hlangdev/hv-lang) (`hvc`).
+Building from source requires the [H toolchain](https://github.com/hlangdev/H) (`hlc` and `hlpkg`). Optional strict policy checking works with [HV](https://github.com/hlangdev/HV) (`hvc`).
 
 ```sh
 hlpkg sync
